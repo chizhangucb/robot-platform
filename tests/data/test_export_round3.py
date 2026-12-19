@@ -1,6 +1,7 @@
 """C05 round 3 for exports: a retraction never claims cancelled while the export is readable (finding 2), the drift
 refusal names the measured rate and the way out (finding 4), and a refusal names its captured episode once
 (finding 5). Each test here failed on 183de20."""
+
 import shutil
 from pathlib import Path
 
@@ -75,8 +76,11 @@ def test_retraction_filesystem_failure(world, tmp_path, monkeypatch):
         assert types(world) == [RETRACTION_FAILED]  # never cancelled while readable
         failed = world.ds.meta.find(Event, type=RETRACTION_FAILED)[0]
         assert "PermissionError" in failed.data["retraction_failed"] and failed.severity == "error"
-        assert retention.plan(world.ds, retention.Rule(older_than_days=30), now_ns=NOW).retractions[0]["state"] \
+        assert (
+            retention.plan(world.ds, retention.Rule(older_than_days=30), now_ns=NOW)
+            .retractions[0]["state"]
             .startswith("pending")
+        )
     finally:
         parent.chmod(0o755)
     monkeypatch.undo()
@@ -264,9 +268,19 @@ def test_wandering_frame_times_are_named_as_such():
 
     t = np.cumsum([0] + [46_000_000] * 10 + [20_000_000] * 10 + [33_333_333] * 10).astype(np.int64)
     n = len(t)
-    e = EpisodeData("ep_x", "ses_x", "t", t, np.zeros((n, 1), np.float32), np.zeros((n, 1), np.float32),
-                    np.zeros((n, 1), np.float32), np.zeros((n, 1), bool), np.full((n, 1), "autonomous", object),
-                    np.full((n, 1), "policy", object), np.arange(n).reshape(n, 1))
+    e = EpisodeData(
+        "ep_x",
+        "ses_x",
+        "t",
+        t,
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), bool),
+        np.full((n, 1), "autonomous", object),
+        np.full((n, 1), "policy", object),
+        np.arange(n).reshape(n, 1),
+    )
     with pytest.raises(ExportRefused, match="frame times wander"):
         split_at_gaps(e, 30, [])
 
@@ -285,4 +299,3 @@ def test_a_refusal_at_the_captured_source_names_it_once(world, tmp_path):
     msg = str(e.value)
     assert f"captured episode {ids[0]} (as derived episode {derived}) does not allow a gr00t export" in msg
     assert f"(its source {ids[0]})" not in msg and msg.count(ids[0]) == 1
-

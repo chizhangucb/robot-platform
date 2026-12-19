@@ -1,4 +1,5 @@
 """Inputs built from an observation spec, for the policy and skills conformance tests."""
+
 import numpy as np
 
 from rplat.slots import PolicyInput

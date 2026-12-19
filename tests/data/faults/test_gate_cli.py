@@ -1,4 +1,5 @@
 """`rplat data gate` and `rplat data except`: exit codes, the named fault, the recorded exception."""
+
 import json
 import re
 import subprocess
@@ -46,8 +47,13 @@ def test_json_output_lists_each_check(tmp_path):
     d = json.loads(out)
     assert code == 1 and d["passed"] is False and d["clean"] is False
     assert {c["name"]: c["status"] for c in d["checks"]} == {
-        "stream_rate": "pass", "repeated_frames": "pass", "frame_age": "fail", "missing_fields": "pass",
-        "timestamp_order": "pass", "warm_up": "pass"}
+        "stream_rate": "pass",
+        "repeated_frames": "pass",
+        "frame_age": "fail",
+        "missing_fields": "pass",
+        "timestamp_order": "pass",
+        "warm_up": "pass",
+    }
 
 
 def test_a_session_id_is_found_through_the_index(tmp_path, home):
@@ -74,8 +80,18 @@ def test_record_flags_the_failed_episode_invalid_in_the_index(tmp_path, home):
 def test_a_recorded_exception_lets_the_session_through_as_excepted(tmp_path, home):
     path, _ = build(tmp_path / "bad.mcap", "stale_camera")
     assert run("data", "gate", str(path))[0] == 1
-    code, out = run("data", "except", str(path), "--check", "frame_age", "--whole-session", "--reason", "slow hub today",
-                    "--skipped-by", new_id("mem"))
+    code, out = run(
+        "data",
+        "except",
+        str(path),
+        "--check",
+        "frame_age",
+        "--whole-session",
+        "--reason",
+        "slow hub today",
+        "--skipped-by",
+        new_id("mem"),
+    )
     assert code == 0 and "recorded exception exc_" in out
     code, out = run("data", "gate", str(path))
     assert code == 0 and "pass with exceptions" in out and "excepted by exc_" in out
@@ -86,8 +102,18 @@ def test_a_recorded_exception_lets_the_session_through_as_excepted(tmp_path, hom
 
 def test_except_refuses_an_unknown_check(tmp_path):
     path, _ = build(tmp_path / "s.mcap")
-    code, out = run("data", "except", str(path), "--check", "vibes", "--whole-session", "--reason", "x",
-                    "--skipped-by", new_id("mem"))
+    code, out = run(
+        "data",
+        "except",
+        str(path),
+        "--check",
+        "vibes",
+        "--whole-session",
+        "--reason",
+        "x",
+        "--skipped-by",
+        new_id("mem"),
+    )
     assert code == 2 and "unknown check" in out
 
 

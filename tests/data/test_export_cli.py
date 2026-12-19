@@ -1,4 +1,5 @@
 """`rplat export lerobot|gr00t|rlds <revision>` and `rplat retention run`: exit codes, output, what is logged."""
+
 import json
 import re
 
@@ -33,10 +34,15 @@ def home(tmp_path, monkeypatch):
 def make(tmp_path, home):
     """A revision of 4 episodes in 2 sessions. ``allowed`` is the formats each episode (by position) may export as,
     decided before the revision is made, as the rights of an episode are."""
+
     def build(allowed=None):
         ws = new_id("ws")
-        made = [record_session(tmp_path / f"a{k}.mcap", [EpSpec(control={0: "policy", 1: "policy"}) for _ in range(2)],
-                               ws=ws) for k in range(2)]
+        made = [
+            record_session(
+                tmp_path / f"a{k}.mcap", [EpSpec(control={0: "policy", 1: "policy"}) for _ in range(2)], ws=ws
+            )
+            for k in range(2)
+        ]
         ids = [i for _, ids in made for i in ids]
         idx = Index(home / "index")
         for p, _ in made:
@@ -44,14 +50,23 @@ def make(tmp_path, home):
         for n, i in enumerate(ids):
             meta = Platform().meta
             decide_license(idx, meta, i, "internal")
-            for fmt in (allowed[n] if allowed else ("lerobot", "gr00t", "rlds")):
+            for fmt in allowed[n] if allowed else ("lerobot", "gr00t", "rlds"):
                 grant_export(idx, meta, i, fmt)
         f = tmp_path / "recipe.yaml"
-        f.write_text(yaml.safe_dump({"name": "cli", "task": new_id("task"), "sessions": [str(p) for p, _ in made],
-                                     "steps": [{"step": "curate"}]}))
+        f.write_text(
+            yaml.safe_dump(
+                {
+                    "name": "cli",
+                    "task": new_id("task"),
+                    "sessions": [str(p) for p, _ in made],
+                    "steps": [{"step": "curate"}],
+                }
+            )
+        )
         code, out = run("--json", "data", "revise", "--recipe", str(f))
         assert code == 0, out
         return json.loads(out)["revision_id"], ids
+
     return build
 
 

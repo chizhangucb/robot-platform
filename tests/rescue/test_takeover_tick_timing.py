@@ -1,6 +1,7 @@
 """Ticks that do not come exactly one period apart. System 0's speed limit counts from the real gap between two
 writes, so the takeover's per-tick cap must too: a tick that comes early after a late one is not clamped. And a
 leader read once per tick (stamped with the control clock, no time of its own) is read once per tick."""
+
 import numpy as np
 import pytest
 from takeover_kit import FOLLOWER_WP0, Holds, ScriptedOperator, rig, ticks
@@ -51,8 +52,14 @@ def test_a_tick_that_comes_early_after_a_late_one_is_not_clamped(tmp_path, state
         r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.4, 2.0), episode_s=6.0)
         hand_leads(r)
     else:  # the policy holds home, the person left the arm far from it: the blend back moves at the cap
-        r = rig(tmp_path, operator=ScriptedOperator(0.4, 2.0), episode_s=8.0, policy=Holds(),
-                leader_waypoints=(FOLLOWER_WP0,), settings={"settle_s": 2.0})
+        r = rig(
+            tmp_path,
+            operator=ScriptedOperator(0.4, 2.0),
+            episode_s=8.0,
+            policy=Holds(),
+            leader_waypoints=(FOLLOWER_WP0,),
+            settings={"settle_s": 2.0},
+        )
     done = late_once_in(r, state)
     assert r.run()[0].end_reason == "finished"
     assert done

@@ -1,5 +1,6 @@
 """A11 recipes as config on rungs 1 to 6 (3 to 6 from C04): a recipe file names its rung, fits its bounds, and is
 stored as write-once versions."""
+
 from __future__ import annotations
 
 import copy
@@ -24,8 +25,14 @@ def rung1(**over):
 
 
 def test_the_ladder_has_rungs_one_to_six_cheapest_first():
-    assert [(r.number, r.name) for r in RUNGS] == [(1, "bc"), (2, "bc_large"), (3, "dagger_weighted"),
-                                                    (4, "recap_lite"), (5, "residual_rl"), (6, "distill")]
+    assert [(r.number, r.name) for r in RUNGS] == [
+        (1, "bc"),
+        (2, "bc_large"),
+        (3, "dagger_weighted"),
+        (4, "recap_lite"),
+        (5, "residual_rl"),
+        (6, "distill"),
+    ]
     assert RUNGS[0].max_hidden < RUNGS[1].max_hidden and RUNGS[0].max_steps < RUNGS[1].max_steps
     assert [next_rung(r) for r in RUNGS] == [*RUNGS[1:], None]
     assert rung(1) is rung("1") is rung("bc") is RUNGS[0]
@@ -51,12 +58,20 @@ def test_each_default_recipe_loads_on_its_rung():
         assert cfg.rung is r and cfg.train.trainer == r.trainer
 
 
-@pytest.mark.parametrize("over,word", [
-    ({"hidden": [256, 256]}, "layers up to 128"), ({"steps": 6000}, "up to 5000 training steps"),
-    ({"max_seconds": 301}, "time cap up to 300"), ({"rung": 9}, "no rung"), ({"rung": "lerobot policies (ACT first)"}, "planned"),
-    ({"rung": "recap_lite"}, "runs trainer recap_lite"),
-    ({"key": "Bad Key"}, "lowercase"), ({"compute": "skypilot"}, "compute"), ({"lr": 0.0}, "lr"),
-])
+@pytest.mark.parametrize(
+    "over,word",
+    [
+        ({"hidden": [256, 256]}, "layers up to 128"),
+        ({"steps": 6000}, "up to 5000 training steps"),
+        ({"max_seconds": 301}, "time cap up to 300"),
+        ({"rung": 9}, "no rung"),
+        ({"rung": "lerobot policies (ACT first)"}, "planned"),
+        ({"rung": "recap_lite"}, "runs trainer recap_lite"),
+        ({"key": "Bad Key"}, "lowercase"),
+        ({"compute": "skypilot"}, "compute"),
+        ({"lr": 0.0}, "lr"),
+    ],
+)
 def test_a_recipe_that_does_not_fit_its_rung_or_a10_is_refused(over, word):
     with pytest.raises(RecipeRefused, match=word):
         RecipeConfig.from_dict(rung1(**over))

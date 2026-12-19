@@ -1,5 +1,6 @@
 """The gamepad's enable button is a required deadman: nothing moves unless it is held, and a pad that stops
 reporting counts as released."""
+
 import math
 
 import pytest
@@ -77,12 +78,15 @@ def test_stick_drift_inside_the_deadzone_moves_nothing(pad):
     assert drive(c, g).values == (0.0,) * 6
 
 
-@pytest.mark.parametrize("change,word", [
-    (lambda p: p.buttons.clear(), "no button 'rb'"),
-    (lambda p: p.buttons.update(rb=1), "not True or False"),
-    (lambda p: p.axes.update(left_x=float("nan")), "not a finite number"),
-    (lambda p: p.axes.pop("right_y"), "no axis 'right_y'"),
-])
+@pytest.mark.parametrize(
+    "change,word",
+    [
+        (lambda p: p.buttons.clear(), "no button 'rb'"),
+        (lambda p: p.buttons.update(rb=1), "not True or False"),
+        (lambda p: p.axes.update(left_x=float("nan")), "not a finite number"),
+        (lambda p: p.axes.pop("right_y"), "no axis 'right_y'"),
+    ],
+)
 def test_a_pad_state_that_is_missing_or_not_finite_is_refused(pad, change, word):
     c, p, g = pad
     change(p)
@@ -90,12 +94,15 @@ def test_a_pad_state_that_is_missing_or_not_finite_is_refused(pad, change, word)
         g.read()
 
 
-@pytest.mark.parametrize("kw,word", [
-    ({"enable_button": ""}, "needs an enable button"),
-    ({"enable_button": "left_x"}, "both the enable button and a stick"),
-    ({"axes": {"left_x": ("shoulder_pan", 1)}}, "exactly once"),
-    ({"speed": float("inf")}, "speed"),
-])
+@pytest.mark.parametrize(
+    "kw,word",
+    [
+        ({"enable_button": ""}, "needs an enable button"),
+        ({"enable_button": "left_x"}, "both the enable button and a stick"),
+        ({"axes": {"left_x": ("shoulder_pan", 1)}}, "exactly once"),
+        ({"speed": float("inf")}, "speed"),
+    ],
+)
 def test_a_gamepad_without_a_working_deadman_cannot_be_built(kw, word):
     with pytest.raises(ValueError, match=word):
         FakeGamepad(**kw)
@@ -136,13 +143,16 @@ def test_a_take_that_begins_outside_the_joint_limits_is_refused():
         g.begin([0.3, 0, 0, 0, 0, 0.1])
 
 
-@pytest.mark.parametrize("limits,word", [
-    (None, "needs the arm's joint limits"),
-    ({"shoulder_pan": (-1, 1)}, "the arm has"),
-    ({**FAKE_LIMITS, "elbow_flex": (1.0, -1.0)}, "lo below hi"),
-    ({**FAKE_LIMITS, "elbow_flex": (float("nan"), 1.0)}, "two finite numbers"),
-    ({**FAKE_LIMITS, "elbow_flex": (False, 1.0)}, "two finite numbers"),
-])
+@pytest.mark.parametrize(
+    "limits,word",
+    [
+        (None, "needs the arm's joint limits"),
+        ({"shoulder_pan": (-1, 1)}, "the arm has"),
+        ({**FAKE_LIMITS, "elbow_flex": (1.0, -1.0)}, "lo below hi"),
+        ({**FAKE_LIMITS, "elbow_flex": (float("nan"), 1.0)}, "two finite numbers"),
+        ({**FAKE_LIMITS, "elbow_flex": (False, 1.0)}, "two finite numbers"),
+    ],
+)
 def test_a_real_gamepad_without_good_joint_limits_cannot_be_built(limits, word):
     with pytest.raises(ValueError, match=word):
         GamepadTeleop("030000005e0400008e02000014010000", limits=limits)
@@ -155,8 +165,11 @@ class QuietSource:
         self.clock, self.x = clock, 1.0
 
     def __call__(self):
-        return PadState(self.clock(), {"left_x": self.x, "left_y": 0.0, "right_x": 0.0, "right_y": 0.0,
-                                       "dpad_x": 0.0, "dpad_y": 0.0}, {"rb": True})
+        return PadState(
+            self.clock(),
+            {"left_x": self.x, "left_y": 0.0, "right_x": 0.0, "right_y": 0.0, "dpad_x": 0.0, "dpad_y": 0.0},
+            {"rb": True},
+        )
 
 
 def quiet_pad():
@@ -196,12 +209,22 @@ def test_the_real_sdl_pad_that_stopped_reporting_counts_as_released(monkeypatch)
     import sys
     import types
 
-    js = types.SimpleNamespace(get_guid=lambda: "GUID-1", init=lambda: None, quit=lambda: None,
-                               get_axis=lambda n: 1.0 if n == 0 else 0.0, get_hat=lambda n: (0, 0),
-                               get_button=lambda n: 1 if n == 5 else 0)
-    monkeypatch.setitem(sys.modules, "pygame", types.SimpleNamespace(
-        joystick=types.SimpleNamespace(init=lambda: None, get_count=lambda: 1, Joystick=lambda i: js),
-        event=types.SimpleNamespace(pump=lambda: None)))
+    js = types.SimpleNamespace(
+        get_guid=lambda: "GUID-1",
+        init=lambda: None,
+        quit=lambda: None,
+        get_axis=lambda n: 1.0 if n == 0 else 0.0,
+        get_hat=lambda n: (0, 0),
+        get_button=lambda n: 1 if n == 5 else 0,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "pygame",
+        types.SimpleNamespace(
+            joystick=types.SimpleNamespace(init=lambda: None, get_count=lambda: 1, Joystick=lambda i: js),
+            event=types.SimpleNamespace(pump=lambda: None),
+        ),
+    )
     c = Clock()
     g = GamepadTeleop("GUID-1", clock_ns=c, speed=0.5, max_age_s=0.1, limits=FAKE_LIMITS)
     g.connect()

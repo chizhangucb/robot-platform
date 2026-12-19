@@ -1,5 +1,6 @@
 """fake_cloud: the provider's books outlive the process that submitted, billing stops at the cap, failures on
 demand (drop, leak, a provider that ignores terminate), an instance stopped from outside ends its job."""
+
 from __future__ import annotations
 
 import math
@@ -27,8 +28,15 @@ def test_a_bad_price_is_refused(tmp_path, rate):
         FakeCloud(root=tmp_path, usd_per_hour=rate)
 
 
-@pytest.mark.parametrize("kw,word", [(dict(gpu="h100"), "no GPU"), (dict(workdir="/tmp"), "workdir"),
-                                     (dict(cap=math.nan), "max_cost_usd"), (dict(seconds=0), "max_seconds")])
+@pytest.mark.parametrize(
+    "kw,word",
+    [
+        (dict(gpu="h100"), "no GPU"),
+        (dict(workdir="/tmp"), "workdir"),
+        (dict(cap=math.nan), "max_cost_usd"),
+        (dict(seconds=0), "max_seconds"),
+    ],
+)
 def test_a_job_it_cannot_run_is_refused_and_nothing_bills(tmp_path, kw, word):
     fc = cloud(tmp_path)
     with pytest.raises(ValueError, match=word):

@@ -1,6 +1,7 @@
 """System 0's leader calls (``leader_torque``, ``sync_leader``) do their leader I/O outside the lock ``hold`` takes: a
 leader stuck in a read or a write never delays a hold, and a stop that lands before the I/O starts refuses it. Before,
 the I/O ran under that lock and a hold waited a quarter of the watchdog time for it (B04 round 1, R1)."""
+
 import threading
 import time
 
@@ -25,10 +26,12 @@ def stall(dev, name, s0, seen):
 
     def stalled(*a):
         if "hold_s" not in seen:
+
             def hold():
                 t0 = time.monotonic()
                 s0.hold("operator stop while the leader is stalled")
                 seen["hold_s"] = time.monotonic() - t0
+
             th = threading.Thread(target=hold)
             th.start()
             th.join(2.0)

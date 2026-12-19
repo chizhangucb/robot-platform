@@ -1,4 +1,5 @@
 """Spent start tokens survive a restart: SPENT writes through the meta store (A09)."""
+
 import subprocess
 import time
 import sys
@@ -95,7 +96,9 @@ def test_a_restart_cannot_replay_a_token(tmp_path):
         n = time.time_ns()
         print(SPENT.consume("tok_proc", n + 60 * 10**9, n))
     """)
-    run = lambda: subprocess.run([sys.executable, "-c", prog, str(db)], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+    run = lambda: subprocess.run(
+        [sys.executable, "-c", prog, str(db)], capture_output=True, text=True, check=True
+    ).stdout.strip()  # noqa: E731
     assert (run(), run()) == ("True", "False")
 
 
@@ -122,24 +125,37 @@ def test_a_second_platform_does_not_redirect_the_token_store(tmp_path, caplog):
     robot = FakeArm()
     robot.connect()
     ws, station = new_id("ws"), new_id("sta")
-    system = System0(robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2),
-                     workspace_id=ws, station_id=station)
+    system = System0(
+        robot, SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2), workspace_id=ws, station_id=station
+    )
     with caplog.at_level("WARNING"):
         second = Platform.ephemeral(tmp_path / "second")
     assert "already kept in another store" in caplog.text
     now = time.time_ns()
-    token = StartToken(workspace_id=ws, station_id=station, member_id=new_id("mem"), method="station_button",
-                       issued_at_ns=now, expires_at_ns=now + 60_000_000_000)
+    token = StartToken(
+        workspace_id=ws,
+        station_id=station,
+        member_id=new_id("mem"),
+        method="station_button",
+        issued_at_ns=now,
+        expires_at_ns=now + 60_000_000_000,
+    )
     try:
         system.start(token)
         assert first.meta.spent_tokens().is_spent(token.id)
         assert not second.meta.spent_tokens().is_spent(token.id)
         # a new process on the first platform's database cannot replay it
-        prog = ("import sys\nfrom rplat.adapters.meta.sqlite import SQLiteStore\nfrom rplat.safety.tokens import SPENT\n"
-                "from rplat.store.spent import bind_spent_tokens\nbind_spent_tokens(SQLiteStore(sys.argv[1]))\n"
-                "print(SPENT.consume(sys.argv[2], int(sys.argv[3]), 10**12))")
-        out = subprocess.run([sys.executable, "-c", prog, first.meta.path, token.id, str(token.expires_at_ns)],
-                             check=True, capture_output=True, text=True).stdout.strip()
+        prog = (
+            "import sys\nfrom rplat.adapters.meta.sqlite import SQLiteStore\nfrom rplat.safety.tokens import SPENT\n"
+            "from rplat.store.spent import bind_spent_tokens\nbind_spent_tokens(SQLiteStore(sys.argv[1]))\n"
+            "print(SPENT.consume(sys.argv[2], int(sys.argv[3]), 10**12))"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", prog, first.meta.path, token.id, str(token.expires_at_ns)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
         assert out == "False"
     finally:
         system.stop()
@@ -190,8 +206,12 @@ def test_relative_sqlite_paths_key_by_the_real_file(tmp_path, monkeypatch):
     again = SQLiteStore("./meta.sqlite").spent_tokens()
     link = tmp_path / "link.sqlite"
     link.symlink_to(one / "meta.sqlite")
-    assert first.key == again.key == SQLiteStore(str(link)).spent_tokens().key == SQLiteStore(
-        str(one / "meta.sqlite")).spent_tokens().key
+    assert (
+        first.key
+        == again.key
+        == SQLiteStore(str(link)).spent_tokens().key
+        == SQLiteStore(str(one / "meta.sqlite")).spent_tokens().key
+    )
     monkeypatch.chdir(two)
     other = SQLiteStore("meta.sqlite").spent_tokens()  # the same relative name, another file
     assert other.key != first.key
@@ -209,6 +229,8 @@ def test_postgres_keys_name_host_port_database_and_schema():
         u = make_url(url)
         return f"{u.drivername.split('+')[0]}:{u.host}:{u.port or ''}/{u.database}|{options}"
 
-    assert key("postgresql+psycopg://u:p@h:5432/db", "-csearch_path=a") != key("postgresql+psycopg://u:p@h:5432/db", "-csearch_path=b")
+    assert key("postgresql+psycopg://u:p@h:5432/db", "-csearch_path=a") != key(
+        "postgresql+psycopg://u:p@h:5432/db", "-csearch_path=b"
+    )
     assert key("postgresql+psycopg://u:p@h:5432/db") != key("postgresql+psycopg://u:p@h:5433/db")
     assert key("postgresql+psycopg://u:p@h:5432/db") == key("postgresql+psycopg://other:q@h:5432/db")

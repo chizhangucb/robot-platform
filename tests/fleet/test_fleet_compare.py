@@ -1,4 +1,5 @@
 """Cross-station comparison on stored trials: a station problem stands out, a policy problem does not."""
+
 import math
 
 import pytest
@@ -18,18 +19,26 @@ class Fleet:
             sizes = [per] * (sites - 1) + [n - per * (sites - 1)]
         self.sites = {new_id("site"): f"site-{i + 1}" for i in range(len(sizes))}
         site_ids = [sid for sid, size in zip(self.sites, sizes) for _ in range(size)]
-        self.stations = [Station(workspace_id=ws, name=f"t-{i + 1:02d}", site_id=site_ids[i])
-                         for i in range(len(site_ids))]
+        self.stations = [
+            Station(workspace_id=ws, name=f"t-{i + 1:02d}", site_id=site_ids[i]) for i in range(len(site_ids))
+        ]
         self.ck = new_id("ck")
         specs, index = [], 0
         for p in range(trials):
             ic = InitialCondition(seed=p, arm_start={"follower": [0.0] * 6})
             for st in self.stations:
-                specs.append({"index": index, "station_id": st.id, "pair": p, "initial_condition": ic,
-                              "checkpoint_id": self.ck})
+                specs.append(
+                    {"index": index, "station_id": st.id, "pair": p, "initial_condition": ic, "checkpoint_id": self.ck}
+                )
                 index += 1
-        self.plan = TrialPlan(workspace_id=ws, task_id=new_id("task"), task_version=1, checkpoint_ids=(self.ck,),
-                              trials=specs, sequential=False)
+        self.plan = TrialPlan(
+            workspace_id=ws,
+            task_id=new_id("task"),
+            task_version=1,
+            checkpoint_ids=(self.ck,),
+            trials=specs,
+            sequential=False,
+        )
 
     def trials(self, outcome):
         """``outcome(station_index, pair)`` gives success (None: unjudged; the string "skip": no trial stored)."""
@@ -39,8 +48,17 @@ class Fleet:
             ok = outcome(idx[s.station_id], s.pair)
             if ok == "skip":
                 continue
-            out.append(Trial(workspace_id=self.ws, plan_id=self.plan.id, index=s.index, checkpoint_id=self.ck,
-                             station_id=s.station_id, initial_condition=s.initial_condition, success=ok))
+            out.append(
+                Trial(
+                    workspace_id=self.ws,
+                    plan_id=self.plan.id,
+                    index=s.index,
+                    checkpoint_id=self.ck,
+                    station_id=s.station_id,
+                    initial_condition=s.initial_condition,
+                    success=ok,
+                )
+            )
         return out
 
     def compare(self, outcome, **kw):
@@ -54,8 +72,11 @@ def baseline(i, p):
 
 def test_newcombe_hybrid_score_matches_the_published_table():
     # Newcombe 1998, Stat Med 17:873, Table II, method 10
-    for (k1, n1, k2, n2), (lo, hi) in {(56, 70, 48, 80): (0.0524, 0.3339), (9, 10, 3, 10): (0.1705, 0.8090),
-                                       (10, 10, 0, 20): (0.6791, 1.0)}.items():
+    for (k1, n1, k2, n2), (lo, hi) in {
+        (56, 70, 48, 80): (0.0524, 0.3339),
+        (9, 10, 3, 10): (0.1705, 0.8090),
+        (10, 10, 0, 20): (0.6791, 1.0),
+    }.items():
         d, a, b = diff_interval(k1, n1, k2, n2, 0.95)
         assert math.isclose(d, k1 / n1 - k2 / n2)
         assert round(a, 4) == lo and round(b, 4) == hi
@@ -104,8 +125,7 @@ def test_a_bad_station_alone_at_its_site_cannot_be_told_from_its_site():
     r = f.compare(lambda i, p: False if i == 0 else baseline(i, p))
     assert r.flagged == [] and r.diagnosis == "site"
     assert [s.flag for s in r.sites] == ["worse", None] and r.sites[0].test.rest_n == 60
-    assert any("one station compared (t-01)" in x and "cannot tell the site from that station" in x
-               for x in r.reasons)
+    assert any("one station compared (t-01)" in x and "cannot tell the site from that station" in x for x in r.reasons)
     # its mates at the other site are compared only with each other: nothing is put on them
     assert r.stations[1].fleet_test.rest == ("t-03",) and r.stations[1].flag is None
 
@@ -187,8 +207,10 @@ def test_a_site_whose_every_station_is_worse_is_a_site_problem():
 
 def test_a_site_left_with_no_station_says_so():
     f = Fleet(n=4, sites=2, trials=100)
-    r = f.compare(lambda i, p: "skip" if i == 0 else True,
-                  mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    r = f.compare(
+        lambda i, p: "skip" if i == 0 else True,
+        mismatches={f.stations[1].id: ["control rate 50 Hz, the template's is 30 Hz"]},
+    )
     assert r.flagged == ["t-02"] and r.sites[0].n == 0
     assert r.sites[0].notes and "not compared" in r.sites[0].notes[0]
     assert any("site-1" in x and "not compared" in x for x in r.reasons)
@@ -228,8 +250,9 @@ def test_too_few_trials_to_see_a_difference_are_inconclusive_never_consistent():
     assert any("below the target" in x and "not ruled out" in x for x in r.reasons)
 
 
-@pytest.mark.parametrize("kw", [{"level": float("nan")}, {"alpha": 0}, {"alpha": True}, {"target": 1.5},
-                                {"min_effect": float("inf")}])
+@pytest.mark.parametrize(
+    "kw", [{"level": float("nan")}, {"alpha": 0}, {"alpha": True}, {"target": 1.5}, {"min_effect": float("inf")}]
+)
 def test_bad_settings_are_refused(kw):
     with pytest.raises(ResultError):
         Fleet(n=3, sites=1, trials=2).compare(baseline, **kw)
@@ -239,9 +262,17 @@ def test_trials_that_break_the_plan_are_refused():
     f = Fleet(n=3, sites=1, trials=2)
     good = f.trials(baseline)
     other = Fleet(n=3, sites=1, trials=2)
+
     def trial(**kw):
-        base = {"workspace_id": WS, "plan_id": f.plan.id, "index": 0, "checkpoint_id": f.ck,
-                "station_id": f.stations[0].id, "initial_condition": good[0].initial_condition, "success": True}
+        base = {
+            "workspace_id": WS,
+            "plan_id": f.plan.id,
+            "index": 0,
+            "checkpoint_id": f.ck,
+            "station_id": f.stations[0].id,
+            "initial_condition": good[0].initial_condition,
+            "success": True,
+        }
         return Trial(**{**base, **kw})
 
     cases = {
@@ -268,8 +299,13 @@ def test_a_plan_that_is_not_a_fleet_plan_is_refused():
     bad = TrialPlan(workspace_id=WS, task_id=f.plan.task_id, task_version=1, checkpoint_ids=(f.ck,), trials=specs)
     with pytest.raises(ResultError, match="one initial condition"):
         check_fleet_plan(bad)
-    two = TrialPlan(workspace_id=WS, task_id=f.plan.task_id, task_version=1, checkpoint_ids=(f.ck, new_id("ck")),
-                    trials=[s.model_dump() for s in f.plan.trials])
+    two = TrialPlan(
+        workspace_id=WS,
+        task_id=f.plan.task_id,
+        task_version=1,
+        checkpoint_ids=(f.ck, new_id("ck")),
+        trials=[s.model_dump() for s in f.plan.trials],
+    )
     with pytest.raises(ResultError, match="one checkpoint"):
         check_fleet_plan(two)
     with pytest.raises(ResultError, match="not given"):
@@ -370,8 +406,9 @@ def test_every_fleet_shape_flags_only_bad_stations_and_whole_bad_sites(shape):
         got_st = {i: s.flag for i, s in enumerate(r.stations) if s.flag}
         got_si = {i: s.flag for i, s in enumerate(r.sites) if s.flag}
         assert got_st == want_st and got_si == want_si, (trials, r.text())
-        assert r.diagnosis == want_diag or (want_diag == "consistent" and trials == 20
-                                            and r.diagnosis == "inconclusive"), (trials, r.text())
+        assert r.diagnosis == want_diag or (
+            want_diag == "consistent" and trials == 20 and r.diagnosis == "inconclusive"
+        ), (trials, r.text())
 
 
 def test_a_single_station_fleet_is_refused():
@@ -379,9 +416,21 @@ def test_a_single_station_fleet_is_refused():
         Fleet(sizes=(1,), trials=5).compare(baseline)
 
 
-@pytest.mark.parametrize("shape", [((2, 3), {2, 3, 4}), ((3, 2), {0, 1, 2}), ((4,), {0, 1}),
-                                   ((2, 2, 2), {0, 1, 2, 3}), ((2, 1), {2}), ((2, 2), {0, 1}), ((3,), {0, 1}),
-                                   ((2, 2), {0, 1, 2}), ((1, 3, 1), {1, 2, 3, 4})], ids=_label)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        ((2, 3), {2, 3, 4}),
+        ((3, 2), {0, 1, 2}),
+        ((4,), {0, 1}),
+        ((2, 2, 2), {0, 1, 2, 3}),
+        ((2, 1), {2}),
+        ((2, 2), {0, 1}),
+        ((3,), {0, 1}),
+        ((2, 2), {0, 1, 2}),
+        ((1, 3, 1), {1, 2, 3, 4}),
+    ],
+    ids=_label,
+)
 def test_noisy_fleets_never_flag_good_stations_or_a_bad_site_as_stations(shape):
     # random outcomes, good stations at 0.55, bad ones at 0.15, 20 trials: on 96b452a these flagged a good station
     # (or the stations of a bad site) in 18 to 84 of every 100 runs; what is left is the stated false-flag rate
@@ -396,7 +445,8 @@ def test_noisy_fleets_never_flag_good_stations_or_a_bad_site_as_stations(shape):
         r = f.compare(lambda i, p, draws={}: draws.setdefault((i, p), rng.random() < (0.15 if i in bad else 0.55)))
         flags = [s.flag for s in r.stations]
         wrong += any(flags[i] for i in range(len(flags)) if i not in bad) or any(
-            flags[i] == "worse" for rg in whole for i in rg)
+            flags[i] == "worse" for rg in whole for i in rg
+        )
     assert wrong <= 3
 
 
@@ -453,8 +503,9 @@ def test_a_good_station_left_with_one_other_is_never_flagged():
     r = Fleet(sizes=(2, 1), trials=100).compare(lambda i, p: (p * 37 + 3 * i) % 100 < (0, 15, 55)[i])
     assert r.flagged == ["t-01"] and r.diagnosis == "station"
     assert r.stations[2].flag is None and r.stations[1].flag is None
-    assert any("t-02 and t-03 differ" in x and "t-01 (worse) set aside" in x and "cannot say which" in x
-               for x in r.reasons)
+    assert any(
+        "t-02 and t-03 differ" in x and "t-01 (worse) set aside" in x and "cannot say which" in x for x in r.reasons
+    )
     assert "inconclusive" in r.stations[2].notes[-1]
 
 
@@ -465,8 +516,13 @@ def test_two_stations_left_beside_a_bad_site_are_judged_by_the_target_only():
     outcome = lambda i, p: False if i < 3 else shifted(i, p)  # noqa: E731
     r = f.compare(outcome)
     assert r.flagged == [] and r.diagnosis == "site" and [s.flag for s in r.sites] == ["worse", None]
-    assert any("t-03 and t-04 differ" in x and "site site-1 (a site problem) set aside" in x and "inconclusive" in x
-               and "give a target" in x for x in r.reasons)
+    assert any(
+        "t-03 and t-04 differ" in x
+        and "site site-1 (a site problem) set aside" in x
+        and "inconclusive" in x
+        and "give a target" in x
+        for x in r.reasons
+    )
     r = f.compare(outcome, target=0.5)
     assert r.flagged == ["t-03"] and r.stations[2].flag == "worse" and r.diagnosis == "site+station"
     assert any(x.startswith("t-03 is below the target 0.500 and t-04 is not") for x in r.reasons)
@@ -481,8 +537,10 @@ def test_two_stations_left_beside_a_bad_site_are_judged_by_the_target_only():
 
 def test_two_stations_left_beside_an_off_template_one_are_not_told_apart():
     f = Fleet(sizes=(3,), trials=100)
-    r = f.compare(lambda i, p: False if i == 1 else shifted(i, p),
-                  mismatches={f.stations[0].id: ["control rate 50 Hz, the template's is 30 Hz"]})
+    r = f.compare(
+        lambda i, p: False if i == 1 else shifted(i, p),
+        mismatches={f.stations[0].id: ["control rate 50 Hz, the template's is 30 Hz"]},
+    )
     assert r.flagged == ["t-01"] and r.stations[1].flag is None and r.stations[2].flag is None
     assert r.diagnosis == "station"  # the mismatch, never a difference of the two left
     assert any("t-02 and t-03 differ" in x and "t-01 (off the template) set aside" in x for x in r.reasons)

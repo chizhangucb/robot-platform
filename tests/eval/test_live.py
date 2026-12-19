@@ -7,6 +7,7 @@ generator, shared by both policies in a pair.
 
     uv run pytest tests/eval/test_live.py -s
 """
+
 import numpy as np
 import pytest
 
@@ -39,12 +40,14 @@ def run_episode(speed: float, ic: InitialCondition) -> bool:
     reset_stations()
     clock = SimClock()
     robot = slots.create("simulator", "kinematic", clock=clock.seconds).build(
-        {"robot": "kinematic", "arm": "follower", "joints": list(JOINTS), "goal": [GOAL] * 6})
+        {"robot": "kinematic", "arm": "follower", "joints": list(JOINTS), "goal": [GOAL] * 6}
+    )
     robot.connect()
     limits = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=0.5, max_step=0.5, max_speed=3.0)
     s0 = System0(robot, limits, station_id="sta_live", workspace_id="ws_live", session_id="ses_live", clock_ns=clock)
-    policy = slots.create("policy", "scripted", arm="follower", joints=JOINTS, waypoints=[[GOAL] * 6], speed=speed,
-                          horizon=10, dt=1 / HZ)
+    policy = slots.create(
+        "policy", "scripted", arm="follower", joints=JOINTS, waypoints=[[GOAL] * 6], speed=speed, horizon=10, dt=1 / HZ
+    )
     policy.load(None)
     policy.reset()
     chunk, row = None, 0
@@ -54,8 +57,9 @@ def run_episode(speed: float, ic: InitialCondition) -> bool:
             clock.ns += round(1e9 / HZ)
             if chunk is None or row >= 5:
                 obs = robot.observe()
-                chunk = policy.infer(PolicyInput(observations={policy.state_key: np.asarray(obs.joints)},
-                                                 time_ns=clock.ns))
+                chunk = policy.infer(
+                    PolicyInput(observations={policy.state_key: np.asarray(obs.joints)}, time_ns=clock.ns)
+                )
                 row = 0
             s0.command(np.asarray(chunk.row(row)))
             row += 1
@@ -67,10 +71,19 @@ def run_episode(speed: float, ic: InitialCondition) -> bool:
 
 
 def run_plan(world, plan, ck_speed):
-    return [Trial(workspace_id=world.ws, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                  station_id=s.station_id, initial_condition=s.initial_condition,
-                  success=run_episode(ck_speed[s.contender], s.initial_condition), judge_id=plan.judge_id)
-            for s in plan.trials]
+    return [
+        Trial(
+            workspace_id=world.ws,
+            plan_id=plan.id,
+            index=s.index,
+            checkpoint_id=s.checkpoint_id,
+            station_id=s.station_id,
+            initial_condition=s.initial_condition,
+            success=run_episode(ck_speed[s.contender], s.initial_condition),
+            judge_id=plan.judge_id,
+        )
+        for s in plan.trials
+    ]
 
 
 def ics(seed, n=100):
@@ -80,23 +93,34 @@ def ics(seed, n=100):
 
 def test_the_simulated_policies_have_the_rates_we_say():
     for name, s in SPEEDS.items():
-        wins = [run_episode(s, InitialCondition(arm_start={"follower": [GOAL - u] * 6}))
-                for u in np.linspace(0.005, 0.995, 100)]
+        wins = [
+            run_episode(s, InitialCondition(arm_start={"follower": [GOAL - u] * 6}))
+            for u in np.linspace(0.005, 0.995, 100)
+        ]
         assert abs(sum(wins) / 100 - s) <= 0.03, (name, sum(wins))
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4, 5, 6, 7])
 def test_true_difference_is_inside_the_interval(world, seed):
-    plan = P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                        initial_conditions=ics(seed), checkpoint_ids=[world.a, world.b], judge_id=world.judge,
-                        sequential=False)
+    plan = P.build_plan(
+        workspace_id=world.ws,
+        task_id=world.task,
+        task_version=1,
+        station_id=world.station,
+        initial_conditions=ics(seed),
+        checkpoint_ids=[world.a, world.b],
+        judge_id=world.judge,
+        sequential=False,
+    )
     trials = run_plan(world, plan, {world.a: SPEEDS["slow"], world.b: SPEEDS["fast"]})
     r = compare(plan, trials, world.a, world.b, meta=world.meta)
     lo, hi = r.comparison.ci_diff
     true_diff = SPEEDS["fast"] - SPEEDS["slow"]
-    print(f"seed {seed}: {r.pairs.n} pairs, slow {r.comparison.p_baseline:.2f}, fast {r.comparison.p_candidate:.2f}, "
-          f"diff {r.pairs.diff:+.3f}, 95% [{lo:+.3f}, {hi:+.3f}], true {true_diff:+.2f}, {r.comparison.decision}"
-          f"{' (exploratory)' if r.comparison.exploratory else ''}")
+    print(
+        f"seed {seed}: {r.pairs.n} pairs, slow {r.comparison.p_baseline:.2f}, fast {r.comparison.p_candidate:.2f}, "
+        f"diff {r.pairs.diff:+.3f}, 95% [{lo:+.3f}, {hi:+.3f}], true {true_diff:+.2f}, {r.comparison.decision}"
+        f"{' (exploratory)' if r.comparison.exploratory else ''}"
+    )
     assert r.pairs.n == 100
     assert lo <= true_diff <= hi
     assert r.comparison.decision == "candidate_better"

@@ -1,6 +1,7 @@
 """CHI-981: ``data revise`` on a raw path outside home/sessions never rewrites an indexed session's raw_log_key, so
 retention keeps counting the original blob key as that session's. The first two tests failed on origin/main
 2a11c1e; the others hold on both."""
+
 import shutil
 
 import pytest

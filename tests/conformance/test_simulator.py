@@ -1,4 +1,5 @@
 """Simulator conformance: builds a working robot; parameters and rollouts when declared."""
+
 import numpy as np
 import pytest
 from harness import lacks, may_move, needs, slot_targets

@@ -6,6 +6,7 @@ on rights read after the bytes it trains on are final. So rights are read once m
 submitted (a change refuses it by name), and once more after the job finishes and before the checkpoint record is
 stored (a change ends the job ``failed`` by name, with no checkpoint record).
 """
+
 from typing import Any
 
 import pytest
@@ -67,8 +68,9 @@ def new_jobs(meta, before: set[str]) -> list[Any]:
 
 
 @pytest.mark.parametrize("how", CHANGES)
-def test_rights_changed_while_the_export_is_written_refuse_the_job_before_it_is_submitted(trained, monkeypatch,
-                                                                                         tmp_path, how):
+def test_rights_changed_while_the_export_is_written_refuse_the_job_before_it_is_submitted(
+    trained, monkeypatch, tmp_path, how
+):
     """Codex's probe: the change lands inside ``write_dataset``, after every earlier rights read."""
     meta = trained.platform.meta
     before_jobs = {j.id for j in meta.find(TrainingJob)}
@@ -85,8 +87,13 @@ def test_rights_changed_while_the_export_is_written_refuse_the_job_before_it_is_
     monkeypatch.setattr(bc, "write_dataset", write)
     compute = Compute(tmp_path / "jobs")
     with pytest.raises(TrainingRefused, match="before the job was submitted") as e:
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(seed=138),
-                         member_id=trained.member, compute=compute)
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(seed=138),
+            member_id=trained.member,
+            compute=compute,
+        )
     assert changed
     assert any(changed[0] in r for r in e.value.reasons), e.value.reasons
     assert compute.submitted == []
@@ -105,8 +112,13 @@ def test_rights_changed_while_the_job_runs_fail_it_with_no_checkpoint_record(tra
     ep_id = training_view(datasets(trained.platform), trained.revised.revision).episodes[0].id
     compute = Compute(tmp_path / "jobs", on_wait=lambda: change_rights(trained, ep_id, how, monkeypatch))
     with pytest.raises(TrainingFailed, match="after the job finished") as e:
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(seed=139),
-                         member_id=trained.member, compute=compute)
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(seed=139),
+            member_id=trained.member,
+            compute=compute,
+        )
     assert ep_id in str(e.value)
     assert len(compute.submitted) == 1
     assert {c.id for c in meta.find(Checkpoint)} == before_cks
@@ -119,7 +131,12 @@ def test_rights_changed_while_the_job_runs_fail_it_with_no_checkpoint_record(tra
 def test_unchanged_rights_still_train(trained, tmp_path):
     """The new reads refuse nothing on their own: with rights left alone the same run succeeds."""
     compute = Compute(tmp_path / "jobs")
-    out = train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(seed=140),
-                           member_id=trained.member, compute=compute)
+    out = train_checkpoint(
+        trained.platform,
+        revision_id=trained.revised.revision.id,
+        recipe=recipe(seed=140),
+        member_id=trained.member,
+        compute=compute,
+    )
     assert out.job.status == "succeeded" and len(compute.submitted) == 1
     assert trained.platform.meta.get(Checkpoint, out.checkpoint.id).training_job_id == out.job.id

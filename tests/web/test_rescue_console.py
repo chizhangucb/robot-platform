@@ -2,6 +2,7 @@
 API route with the same check; a person claims, takes over, hands back and resolves with a label, each write naming
 the request it acts on; Operators act only on stations they hold; a takeover is asked only of a simulated station
 whose run listens to the console; a station row nobody can read is shown by name and the rest still are."""
+
 from __future__ import annotations
 
 import pytest
@@ -24,8 +25,15 @@ def seed(site, *, report: bool = True, sta: str | None = None, name: str = "sim6
     """A stuck request on the station, and (``report``) a console run listening for it."""
     q = queue(site)
     sta = sta or site.station_id
-    e, _ = q.request(sta, station=name, rung="operator_rescue", cause="stuck: no joint moved for 2.0 s",
-                     monitor="stuck", session_id=SES, episode_id=EP)
+    e, _ = q.request(
+        sta,
+        station=name,
+        rung="operator_rescue",
+        cause="stuck: no joint moved for 2.0 s",
+        monitor="stuck",
+        session_id=SES,
+        episode_id=EP,
+    )
     if report:
         q.report(sta, {"state": "autonomous", "session_id": SES, "console": True, "request_id": e.request_id})
     return q, e
@@ -74,12 +82,20 @@ def test_the_console_station_screen_and_failures_render_with_the_request(fresh_s
     q, e = seed(fresh_site)
     c = fresh_site.client("op")
     sid = fresh_site.station_id
-    for path, needles in {f"/web/workspaces/{WS}/rescue": ["Rescue", "1 waiting", "sim6", "stuck: no joint moved",
-                                                           "Claim sim6", e.request_id[:9]],
-                          f"/web/workspaces/{WS}/rescue?part=board": ["data-changed-ns", "Claim sim6"],
-                          f"/web/workspaces/{WS}/stations/{sid}/rescue": ["sim6", "Claim sim6", "The policy drives"],
-                          f"/web/workspaces/{WS}/stations/{sid}/rescue?part=panel": ["data-changed-ns"],
-                          f"/web/workspaces/{WS}/failures": ["Failures"]}.items():
+    for path, needles in {
+        f"/web/workspaces/{WS}/rescue": [
+            "Rescue",
+            "1 waiting",
+            "sim6",
+            "stuck: no joint moved",
+            "Claim sim6",
+            e.request_id[:9],
+        ],
+        f"/web/workspaces/{WS}/rescue?part=board": ["data-changed-ns", "Claim sim6"],
+        f"/web/workspaces/{WS}/stations/{sid}/rescue": ["sim6", "Claim sim6", "The policy drives"],
+        f"/web/workspaces/{WS}/stations/{sid}/rescue?part=panel": ["data-changed-ns"],
+        f"/web/workspaces/{WS}/failures": ["Failures"],
+    }.items():
         r = c.get(path, headers=HTML)
         assert r.status_code == 200, (path, r.text[:400])
         assert r.headers["cache-control"] == "no-store"
@@ -133,8 +149,12 @@ def test_claim_takeover_handback_and_resolve_through_the_forms(fresh_site):
     q.report(sid, {"state": "autonomous", "session_id": SES, "console": True, "request_id": e.request_id})
     assert card(c, sid)["can"]["takeover"]  # the arm is back with the policy: it may be taken again
 
-    r = c.post(f"{web}/resolve", data={"request_id": e.request_id, "label": "stuck", "note": "freed the wrist"},
-               headers=POST, follow_redirects=False)
+    r = c.post(
+        f"{web}/resolve",
+        data={"request_id": e.request_id, "label": "stuck", "note": "freed the wrist"},
+        headers=POST,
+        follow_redirects=False,
+    )
     assert r.status_code == 303
     look = q.look(sid)
     assert look.open is None and look.history[0]["how"] == "stuck: freed the wrist"
@@ -159,8 +179,11 @@ def test_every_form_on_the_rescue_screens_posts_to_an_api_route_with_the_same_ch
     q, e = seed(fresh_site)
     c = fresh_site.client("op")
     sid = fresh_site.station_id
-    pages = [f"/web/workspaces/{WS}/rescue", f"/web/workspaces/{WS}/stations/{sid}/rescue",
-             f"/web/workspaces/{WS}/failures"]
+    pages = [
+        f"/web/workspaces/{WS}/rescue",
+        f"/web/workspaces/{WS}/stations/{sid}/rescue",
+        f"/web/workspaces/{WS}/failures",
+    ]
     forms = set()
 
     def collect():
@@ -198,10 +221,16 @@ def test_a_write_naming_a_request_that_is_no_longer_open_changes_nothing(fresh_s
     b = base(fresh_site)
     sid = fresh_site.station_id
     q.resolve(sid, "someone", "cleared it", request_id=e.request_id, claim=True)
-    new, _ = q.request(sid, station="sim6", rung="operator_rescue", cause="stuck again", monitor="stuck",
-                       session_id=SES)
-    for step, body in (("claim", {}), ("takeover", {}), ("handback", {}), ("release", {}),
-                       ("resolve", {"label": "stuck"})):
+    new, _ = q.request(
+        sid, station="sim6", rung="operator_rescue", cause="stuck again", monitor="stuck", session_id=SES
+    )
+    for step, body in (
+        ("claim", {}),
+        ("takeover", {}),
+        ("handback", {}),
+        ("release", {}),
+        ("resolve", {"label": "stuck"}),
+    ):
         r = c.post(f"{b}/{step}", json={"request_id": e.request_id, **body}, headers=SAME)
         assert r.status_code == 409, (step, r.text)
         assert e.request_id in r.json()["detail"] and new.request_id in r.json()["detail"], (step, r.json())
@@ -271,7 +300,9 @@ def test_an_operator_acts_only_on_stations_they_hold(fresh_site):
     q, e = seed(fresh_site, sta=bench.id, name=bench.name)
     c = fresh_site.client("op")
     for step in ("claim", "takeover", "handback", "release", "resolve"):
-        r = c.post(f"{base(fresh_site, bench.id)}/{step}", json={"request_id": e.request_id, "label": "stuck"}, headers=SAME)
+        r = c.post(
+            f"{base(fresh_site, bench.id)}/{step}", json={"request_id": e.request_id, "label": "stuck"}, headers=SAME
+        )
         assert r.status_code == 403 and "do not hold station bench-1" in r.json()["detail"], (step, r.text)
     got = card(c, bench.id)
     assert not any(got["can"].values()) and "do not hold bench-1" in got["why_not"]
@@ -281,8 +312,9 @@ def test_an_operator_acts_only_on_stations_they_hold(fresh_site):
 
 
 def test_an_engineer_without_a_station_role_reads_but_never_acts(fresh_site):
-    fresh_site.app.state.access.add_member(owner_token(fresh_site), WS, email="ana@example.com", roles=["engineer"],
-                                           station_ids=[])
+    fresh_site.app.state.access.add_member(
+        owner_token(fresh_site), WS, email="ana@example.com", roles=["engineer"], station_ids=[]
+    )
     q, e = seed(fresh_site)
     c = fresh_site.client("ana")
     assert c.get(f"/web/workspaces/{WS}/rescue", headers=HTML).status_code == 200
@@ -301,8 +333,11 @@ def test_a_non_member_gets_the_same_404_and_a_signed_out_caller_401(fresh_site):
     assert fresh_site.client().get(f"/workspaces/{WS}/rescue").status_code == 401
     me = fresh_site.app.state.access.me(fresh_site.token("op"))
     home = next(w["workspace_id"] for w in me["workspaces"] if w["home"])
-    r = fresh_site.client("op").post(f"/workspaces/{home}/stations/{fresh_site.station_id}/rescue/claim",
-                                     json={"request_id": e.request_id}, headers=SAME)
+    r = fresh_site.client("op").post(
+        f"/workspaces/{home}/stations/{fresh_site.station_id}/rescue/claim",
+        json={"request_id": e.request_id},
+        headers=SAME,
+    )
     assert r.status_code in (403, 404)
     assert q.look(fresh_site.station_id).open.state == "waiting"
 
@@ -310,8 +345,11 @@ def test_a_non_member_gets_the_same_404_and_a_signed_out_caller_401(fresh_site):
 def test_a_form_posted_from_another_site_is_refused(fresh_site):
     q, e = seed(fresh_site)
     c = fresh_site.client("op")
-    r = c.post(f"/web{base(fresh_site)}/claim", data={"request_id": e.request_id},
-               headers={**HTML, "origin": "https://evil.example"})
+    r = c.post(
+        f"/web{base(fresh_site)}/claim",
+        data={"request_id": e.request_id},
+        headers={**HTML, "origin": "https://evil.example"},
+    )
     assert r.status_code == 401 and q.look(fresh_site.station_id).open.state == "waiting"
 
 
@@ -323,14 +361,16 @@ def test_a_takeover_is_never_asked_of_a_station_that_moves_a_real_arm(fresh_site
 
     real = slots.adapters
     RealArm = type("RealArm", (real("robot")["sim6"],), {})  # a real adapter on a sim's code: FAKE is not inherited
-    monkeypatch.setattr(slots, "adapters", lambda slot: {**real(slot), "so101": RealArm} if slot == "robot"
-                        else real(slot))
+    monkeypatch.setattr(
+        slots, "adapters", lambda slot: {**real(slot), "so101": RealArm} if slot == "robot" else real(slot)
+    )
     held = [fresh_site.station_id]
     for adapter, why in (("so101", "which moves a real arm"), ("mystery", "does not know")):
         bench = other_station(fresh_site, adapter=adapter, name=f"bench-{adapter}")
         held.append(bench.id)
-        fresh_site.app.state.access.assign_stations(owner_token(fresh_site), WS, member_id(fresh_site, "op"),
-                                                    "operator", held)
+        fresh_site.app.state.access.assign_stations(
+            owner_token(fresh_site), WS, member_id(fresh_site, "op"), "operator", held
+        )
         q, e = seed(fresh_site, sta=bench.id, name=bench.name)
         c = fresh_site.client("op")
         b = base(fresh_site, bench.id)
@@ -342,12 +382,15 @@ def test_a_takeover_is_never_asked_of_a_station_that_moves_a_real_arm(fresh_site
         assert not got["simulated"] and not got["can"]["takeover"] and why in got["why_not"]
 
 
-@pytest.mark.parametrize("report,why", [
-    (None, "never reported"),
-    ({"state": "autonomous", "session_id": SES}, "not a console run"),
-    ({"state": "autonomous", "session_id": "ses_0000000000000002", "console": True}, "not the one reporting now"),
-    ({"state": "ended", "session_id": SES, "console": True}, "has ended"),
-])
+@pytest.mark.parametrize(
+    "report,why",
+    [
+        (None, "never reported"),
+        ({"state": "autonomous", "session_id": SES}, "not a console run"),
+        ({"state": "autonomous", "session_id": "ses_0000000000000002", "console": True}, "not the one reporting now"),
+        ({"state": "ended", "session_id": SES, "console": True}, "has ended"),
+    ],
+)
 def test_a_takeover_is_asked_only_of_a_run_listening_for_that_request(fresh_site, report, why):
     q, e = seed(fresh_site, report=False)
     sid = fresh_site.station_id
@@ -393,8 +436,9 @@ def test_a_run_that_ends_while_the_takeover_is_written_gets_no_ask(fresh_site, m
         got = real(self, station_id)
         if not done:
             done.append(True)
-            queue(fresh_site).report(sid, {"state": "ended", "session_id": SES, "console": True,
-                                           "request_id": e.request_id})
+            queue(fresh_site).report(
+                sid, {"state": "ended", "session_id": SES, "console": True, "request_id": e.request_id}
+            )
         return got
 
     monkeypatch.setattr(RescueQueue, "_read", read)
@@ -409,8 +453,10 @@ def test_a_station_without_a_snapshot_is_not_simulated(fresh_site):
     from rplat.schema import Station
 
     bare = fresh_site.plat.meta.put(Station(workspace_id=WS, name="bare"))
-    assert simulated(fresh_site.plat.meta, bare) == (False, "station bare has no snapshot, so nothing says it is "
-                                                            "simulated")
+    assert simulated(fresh_site.plat.meta, bare) == (
+        False,
+        "station bare has no snapshot, so nothing says it is simulated",
+    )
 
 
 # ---------------------------------------------------------------- a row nobody can read
@@ -424,8 +470,10 @@ def test_a_station_whose_row_cannot_be_read_is_named_and_the_others_still_listed
     q, e = seed(fresh_site)
     q.request(bench.id, station="bench-1", rung="operator_rescue", cause="stuck", monitor="stuck")
     rec, v = fresh_site.plat.meta.get_versioned(Event, derived_id("ev", "rescue_queue", WS, bench.id))
-    fresh_site.plat.meta.put_expecting(Event.model_validate({**rec.model_dump(), "data": {
-        **rec.data, "open": {**rec.data["open"], "rung": "panic"}}}), v)
+    fresh_site.plat.meta.put_expecting(
+        Event.model_validate({**rec.model_dump(), "data": {**rec.data, "open": {**rec.data["open"], "rung": "panic"}}}),
+        v,
+    )
     c = fresh_site.client("op")
     got = c.get(f"/workspaces/{WS}/rescue").json()
     assert [p["station"] for p in got["problems"]] == ["bench-1"] and "unreadable request" in got["problems"][0]["why"]
@@ -445,16 +493,20 @@ def test_the_failures_list_shows_failed_episodes_with_their_labels_and_rescue(fr
     from rplat.data.index import Index
 
     idx = Index(fresh_site.home / "index")
-    eps = [e for e in idx.episodes() if e.workspace_id == WS and e.station_id == fresh_site.station_id
-           and e.derived_from is None]
+    eps = [
+        e
+        for e in idx.episodes()
+        if e.workspace_id == WS and e.station_id == fresh_site.station_id and e.derived_from is None
+    ]
     ep = eps[0]
     with idx.locked():
         idx.label_committed(ep.id, "failure_label", "stuck")
         idx.label_committed(ep.id, "label", "alert:stuck")
         idx.label_committed(ep.id, "label", "rescued")
     q = queue(fresh_site)
-    e, _ = q.request(fresh_site.station_id, station="sim6", rung="operator_rescue", cause="stuck", monitor="stuck",
-                     episode_id=ep.id)
+    e, _ = q.request(
+        fresh_site.station_id, station="sim6", rung="operator_rescue", cause="stuck", monitor="stuck", episode_id=ep.id
+    )
     q.resolve(fresh_site.station_id, "pat", "stuck: freed it", request_id=e.request_id, claim=True)
     c = fresh_site.client("op")
     got = c.get(f"/workspaces/{WS}/failures").json()
@@ -462,8 +514,13 @@ def test_the_failures_list_shows_failed_episodes_with_their_labels_and_rescue(fr
     assert row["failure_label"] == "stuck" and row["alerts"] == ["stuck"] and row["rescued"]
     assert row["rescue"]["how"] == "stuck: freed it" and row["station"] == "sim6"
     assert got["counts"]["stuck"] >= 1
-    want = {x.id for x in idx.episodes() if x.workspace_id == WS and x.derived_from is None
-            and (x.outcome == "failure" or x.failure_label is not None or "needs_review" in x.validity_flags)}
+    want = {
+        x.id
+        for x in idx.episodes()
+        if x.workspace_id == WS
+        and x.derived_from is None
+        and (x.outcome == "failure" or x.failure_label is not None or "needs_review" in x.validity_flags)
+    }
     assert {r["episode_id"] for r in got["episodes"]} == want
     page = c.get(f"/web/workspaces/{WS}/failures?station_id={fresh_site.station_id}", headers=HTML).text
     assert ep.id in page and "stuck: freed it" in page and "rescued" in page
@@ -477,7 +534,8 @@ def test_every_station_on_the_failures_page_is_the_whole_workspace_and_a_blank_a
     every = c.get(f"/web/workspaces/{WS}/failures?station_id=", headers=HTML)  # what the form's first choice sends
     assert every.status_code == 200
     assert every.text.count('class="card') == c.get(f"/web/workspaces/{WS}/failures", headers=HTML).text.count(
-        'class="card')
+        'class="card'
+    )
     for blank in ("", "%20"):
         r = c.get(f"/workspaces/{WS}/failures?station_id={blank}")
         assert r.status_code == 422 and "station_id is blank" in r.json()["detail"], r.text

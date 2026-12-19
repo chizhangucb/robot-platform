@@ -1,5 +1,6 @@
 """CHI-1001: a job process that leaves its process group (``setsid``, a double fork) is still the job's. Cancel, the
 time cap and the end of the job stop it, and the job is not over while it runs."""
+
 import os
 import signal
 import sys
@@ -17,8 +18,9 @@ ESCAPE = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os
 
 
 def spec(code: str, *args: str, seconds: float = 60.0) -> JobSpec:
-    return JobSpec(name="t", command=(sys.executable, "-c", textwrap.dedent(code), *args), max_cost_usd=0.0,
-                   max_seconds=seconds)
+    return JobSpec(
+        name="t", command=(sys.executable, "-c", textwrap.dedent(code), *args), max_cost_usd=0.0, max_seconds=seconds
+    )
 
 
 @pytest.fixture
@@ -63,7 +65,7 @@ def _alive(pid: int) -> bool:
         try:
             with open(f"/proc/{pid}/stat", "rb") as f:
                 stat = f.read()
-            return stat[stat.rfind(b")") + 2:].split()[0] not in (b"Z", b"X")
+            return stat[stat.rfind(b")") + 2 :].split()[0] not in (b"Z", b"X")
         except OSError:
             return False
     import subprocess
@@ -135,6 +137,7 @@ def test_a_daemon_whose_parent_exited_is_still_followed(compute, tmp_path, escap
 def test_the_job_is_not_over_while_its_process_list_cannot_be_read(compute, monkeypatch):
     """Fail closed: a process list that cannot be read never reads as "nothing left", and a job whose leftovers
     cannot be told never ends as a success."""
+
     def broken(token, pgid):
         raise OSError("ps: not found")
 
@@ -203,8 +206,10 @@ def test_the_supervisor_follows_a_setsid_child_when_its_owner_dies(tmp_path, esc
 # ---------------------------------------------------------------- round 1: the list is read before the group goes
 
 #: a child that leaves the group, carries no token (its environment is cleared) and ignores SIGTERM
-STUBBORN = ("import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)")
+STUBBORN = (
+    "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+    "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)"
+)
 
 
 def _starts_stubborn(marker) -> str:
@@ -251,8 +256,9 @@ def test_a_pid_seen_once_and_now_another_process_is_not_the_jobs(escaped):
     not the job's, so it is never counted or signalled."""
     import subprocess
 
-    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
-                         env={**os.environ, local.TOKEN_ENV: "seen-token"})
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"], env={**os.environ, local.TOKEN_ENV: "seen-token"}
+    )
     try:
         escaped.append(p.pid)
         seen: dict = {}
@@ -341,11 +347,13 @@ def test_a_gone_group_is_never_signalled_or_listed_by_its_id_again(compute, tmp_
     monkeypatch.setattr(local, "GRACE_S", 0.3)
     monkeypatch.setattr(local, "KILL_WAIT_S", 0.5)
     marker = tmp_path / "escaped.pid"
-    jid = compute.submit(spec(f"""
+    jid = compute.submit(
+        spec(f"""
         import subprocess, sys, time
         subprocess.Popen([sys.executable, "-c", {ESCAPE!r}, {str(marker)!r}])
         time.sleep(120)
-    """))
+    """)
+    )
     pid = _pid_from(marker, escaped)
     pgid = compute._jobs[jid].proc.pid
     real_kill, real_group, real_list = local._kill, local._signal_group, local._outside_group

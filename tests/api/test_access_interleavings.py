@@ -10,6 +10,7 @@ access afterwards (what each login may do and on which stations, and how many me
 that is refused because access changed while it was issued counts as the token's caller asking again, so it may
 stand in for a token that was issued.
 """
+
 from __future__ import annotations
 
 import itertools
@@ -44,6 +45,7 @@ class Stepper:
                 run()
             self.calls += 1
             return attr(*a, **kw)
+
         return call
 
 
@@ -63,11 +65,13 @@ def world() -> SimpleNamespace:
     w.s2 = meta.put(Station(workspace_id=w.ws, name="s2")).id
     w.names = {w.s1: "s1", w.s2: "s2"}
     w.alice, w.bob = sign("alice", "alice@example.com"), sign("bob", "bob@example.com")
-    w.alice_mid = setup.add_member(w.owner, w.ws, email="alice@example.com", roles=[OPERATOR],
-                                   station_ids=[w.s1])["member_id"]
+    w.alice_mid = setup.add_member(w.owner, w.ws, email="alice@example.com", roles=[OPERATOR], station_ids=[w.s1])[
+        "member_id"
+    ]
     setup.authorize(w.alice, w.ws, "workspace:read", fresh=True)
-    w.bob_mid = setup.add_member(w.owner, w.ws, email="bob@example.com", roles=[OPERATOR],
-                                 station_ids=[w.s1])["member_id"]
+    w.bob_mid = setup.add_member(w.owner, w.ws, email="bob@example.com", roles=[OPERATOR], station_ids=[w.s1])[
+        "member_id"
+    ]
     return w
 
 
@@ -144,5 +148,6 @@ def test_every_interleaving_of_two_operations_is_serial(first: str, second: str)
         got = (got_first, landed[0], access_after(w))
         assert matches(got, a_then_b, first, second) or matches(got, b_then_a, first, second), (
             f"{second!r} inside {first!r} before store call {k}: {got}\n"
-            f"  {first} then {second}: {a_then_b}\n  {second} then {first}: {b_then_a}")
+            f"  {first} then {second}: {a_then_b}\n  {second} then {first}: {b_then_a}"
+        )
     assert k > 0

@@ -1,4 +1,5 @@
 """Fixtures of the fence tests; the helpers are in ``fence_kit``."""
+
 from __future__ import annotations
 
 import pytest
@@ -29,5 +30,3 @@ def judge(platform):
     from rplat.schema import Judge
 
     return platform.meta.put(Judge(workspace_id=WS, name="sim truth", kind="ground_truth", adapter="sim_truth")).id
-
-

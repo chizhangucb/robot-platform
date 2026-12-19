@@ -17,6 +17,7 @@ person's clear and a new start between the first racer's end and the second's. A
 The same for a person's clear paused at each of its lines while another stop sets the latch, and for a hold that gave
 up on the command lock while a person clears and starts again (the live review lane's notes, round 2).
 """
+
 import inspect
 import itertools
 import sys
@@ -55,10 +56,17 @@ class Recording:
     def whole(self):
         problems, marked = [], []
         s0 = self.s0
-        ns = SimpleNamespace(_closed_with=SimpleNamespace(record_failure=None), _writes_base=s0.arm_writes,
-                             _applied_recorded=0, _event_problems=[], _latch_base=self.base, _episodes=1, s0=s0,
-                             _latched_before=self.latched_before,
-                             _s0_recorded={e["type"] for e in self.file[self.start:]})
+        ns = SimpleNamespace(
+            _closed_with=SimpleNamespace(record_failure=None),
+            _writes_base=s0.arm_writes,
+            _applied_recorded=0,
+            _event_problems=[],
+            _latch_base=self.base,
+            _episodes=1,
+            s0=s0,
+            _latched_before=self.latched_before,
+            _s0_recorded={e["type"] for e in self.file[self.start :]},
+        )
         ns.w = SimpleNamespace(failure=None, _lock=threading.RLock(), problem=lambda *a: problems.append(a))
         ns.unrecorded_writes = lambda: ControlLoop.unrecorded_writes(ns)
         ns._untold_stops = lambda wait_s: ControlLoop._untold_stops(ns, wait_s)
@@ -70,7 +78,7 @@ class Recording:
         return whole
 
     def stop_events(self):
-        return sum(1 for e in self.file[self.start:] if e["type"] == "stop_latch_set")
+        return sum(1 for e in self.file[self.start :] if e["type"] == "stop_latch_set")
 
 
 class Racer:
@@ -179,8 +187,14 @@ def race(early_line, late_line, clear=True):
     late.finish()
     command()
     check(*both)
-    seen.update(started_again=started_again, armed=s0.armed, latched=s0.latched, new_run_holds=len(s0.holds) - holds_at_start,
-                second_stop_events=second.stop_events(), untold=s0.latch._untold_since(0))
+    seen.update(
+        started_again=started_again,
+        armed=s0.armed,
+        latched=s0.latched,
+        new_run_holds=len(s0.holds) - holds_at_start,
+        second_stop_events=second.stop_events(),
+        untold=s0.latch._untold_since(0),
+    )
     s0.hold("end of test")
     return seen
 

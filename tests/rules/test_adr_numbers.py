@@ -27,7 +27,9 @@ def test_every_adr_the_code_names_exists():
     for top in ("src", "tests"):
         for path in (ROOT / top).rglob("*.py"):
             for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                missing += [f"{path.relative_to(ROOT)}:{line_no} ADR {n}" for n in NAMED.findall(line) if n not in taken]
+                missing += [
+                    f"{path.relative_to(ROOT)}:{line_no} ADR {n}" for n in NAMED.findall(line) if n not in taken
+                ]
     assert not missing, "names an ADR with no file: " + "; ".join(missing)
 
 

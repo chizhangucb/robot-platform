@@ -1,6 +1,7 @@
 """C02 round 1: after any rollout ends (done, rolled back, aborted, interrupted and resumed) every station runs what
 the record says, and that is the candidate or what the station ran just before the rollout touched it; a station the
 rollout did not switch is never touched; the saved record never says two things."""
+
 from __future__ import annotations
 
 import pytest
@@ -29,13 +30,15 @@ def pointers(p):
 
 
 def events(p, ro_id, type_):
-    return sorted((e for e in p.meta.find(Event, type=type_) if e.data.get("rollout_id") == ro_id),
-                  key=lambda e: e.created_at)
+    return sorted(
+        (e for e in p.meta.find(Event, type=type_) if e.data.get("rollout_id") == ro_id), key=lambda e: e.created_at
+    )
 
 
 def begin(p, f, ck=None, **kw):
-    return ro.start(p, ck or f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE,
-                    allow_fakes=True, **kw)
+    return ro.start(
+        p, ck or f.good2, workspace_id=WS, member_id=f.alice, template=template(p, f), rule=RULE, allow_fakes=True, **kw
+    )
 
 
 def run(p, f, r, runner=None):
@@ -50,6 +53,7 @@ def stopped_after_stage(p, f, r, monkeypatch, k=0):
         real(ctx, **kw)
         if kw.get("current_stage") == k + 1:
             raise SystemExit("stopped between stages")
+
     monkeypatch.setattr(ro, "_set", stop)
     with pytest.raises(SystemExit):
         run(p, f, r)
@@ -71,6 +75,7 @@ def test_an_interrupted_abort_is_finished_by_resume_and_never_advanced(fleet, mo
             if kw.get("status") == "rolled_back":
                 raise SystemExit("stopped after the abort's end record")
             return real(ctx, **kw)
+
         monkeypatch.setattr(ro, "_set", stop)
     else:  # one station is back, the others are not
         real = pm._commit
@@ -78,6 +83,7 @@ def test_an_interrupted_abort_is_finished_by_resume_and_never_advanced(fleet, mo
         def stop(platform, **kw):
             real(platform, **kw)
             raise SystemExit("stopped after the abort's first restore")
+
         monkeypatch.setattr(pm, "_commit", stop)
     with pytest.raises(SystemExit):
         ro.abort(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True)
@@ -104,9 +110,17 @@ def test_done_reads_back_every_station_and_holds_when_one_left_the_checkpoint(fl
 
     def runner(platform, plan, **kw):  # while the last stage is checked, someone switches t-01 to worse
         if plan.trials[0].station_id == sts[7].id and runs(platform)["t-01"] == f.good2:
-            pm.promote(platform, f.worse, station="t-01", member_id=f.alice, workspace_id=WS,
-                       wiring=wiring_for(template(p, f), "t-01"), allow_fakes=True)
+            pm.promote(
+                platform,
+                f.worse,
+                station="t-01",
+                member_id=f.alice,
+                workspace_id=WS,
+                wiring=wiring_for(template(p, f), "t-01"),
+                allow_fakes=True,
+            )
         return inner(platform, plan, **kw)
+
     r = begin(p, f)
     rep = run(p, f, r, runner)
     assert rep.status == "halted" and rep.current_stage == 3, rep.status
@@ -131,7 +145,7 @@ def test_an_abort_never_takes_back_a_promotion_the_rollout_did_not_write(fleet, 
     ro._begin(ctx, 0)  # the stage began (recorded), then the run stopped before its own promotion
     canary = stations(p)[0]
     w = wiring_for(template(p, f), canary.name)
-    for ck in ([f.worse, f.good2] if manual == "worse_then_candidate" else [f.good2]):
+    for ck in [f.worse, f.good2] if manual == "worse_then_candidate" else [f.good2]:
         pm.promote(p, ck, station=canary.name, member_id=f.alice, workspace_id=WS, wiring=w, allow_fakes=True)
     rows = len(history(p.meta, WS, canary.id).rows)
     assert ro.status(p, r.id, workspace_id=WS).stages[0][0]["state"] == "moved_on"
@@ -147,8 +161,15 @@ def test_a_resume_never_adopts_a_promotion_someone_else_wrote_in_its_row(fleet):
     r = begin(p, f)
     ro._begin(ro._context(p, WS, r.id, member_id=f.alice, allow_fakes=True), 0)
     canary = stations(p)[0]
-    pm.promote(p, f.good2, station=canary.name, member_id=f.alice, workspace_id=WS,
-               wiring=wiring_for(template(p, f), canary.name), allow_fakes=True)
+    pm.promote(
+        p,
+        f.good2,
+        station=canary.name,
+        member_id=f.alice,
+        workspace_id=WS,
+        wiring=wiring_for(template(p, f), canary.name),
+        allow_fakes=True,
+    )
     calls = []
     rep = run(p, f, r, seeded(calls=calls))
     assert rep.status == "halted" and calls == [] and any("moved on" in x for x in rep.reasons), rep.reasons
@@ -166,6 +187,7 @@ def test_a_looser_check_of_the_same_promotion_never_stands_in_for_the_rollouts_o
 
     def stop(*a, **k):
         raise SystemExit("stopped before the canary's check")
+
     monkeypatch.setattr(pm, "check_regression", stop)
     with pytest.raises(SystemExit):
         run(p, f, r)
@@ -176,14 +198,33 @@ def test_a_looser_check_of_the_same_promotion_never_stands_in_for_the_rollouts_o
         base, n, out = plan.trials[0].checkpoint_id, 0, []
         for s in plan.trials:
             n += s.checkpoint_id != base
-            out.append(platform.meta.put(Trial(
-                workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id, initial_condition=s.initial_condition,
-                success=not (s.checkpoint_id != base and n == 1), judge_id=sim_truth_id(platform.meta, WS))))
+            out.append(
+                platform.meta.put(
+                    Trial(
+                        workspace_id=WS,
+                        plan_id=plan.id,
+                        index=s.index,
+                        checkpoint_id=s.checkpoint_id,
+                        station_id=s.station_id,
+                        initial_condition=s.initial_condition,
+                        success=not (s.checkpoint_id != base and n == 1),
+                        judge_id=sim_truth_id(platform.meta, WS),
+                    )
+                )
+            )
         return out
+
     loose = RegressionRule.from_dict({"metric": "success_rate", "max_drop": 0.9, "pairs": 4})
-    manual = pm.check_regression(p, station=canary.name, member_id=f.alice, workspace_id=WS, rule=loose,
-                                 wiring=wiring_for(template(p, f), canary.name), allow_fakes=True, runner=one_fails)
+    manual = pm.check_regression(
+        p,
+        station=canary.name,
+        member_id=f.alice,
+        workspace_id=WS,
+        rule=loose,
+        wiring=wiring_for(template(p, f), canary.name),
+        allow_fakes=True,
+        runner=one_fails,
+    )
     assert manual.status == "passed" and manual.drop > RULE.max_drop
     assert ro.status(p, r.id, workspace_id=WS).stages[0][0]["state"] == "promoted"  # not a pass for the rollout
     calls = []
@@ -199,13 +240,22 @@ def test_a_check_under_the_same_rule_and_baseline_is_reused(fleet, monkeypatch):
 
     def stop(*a, **k):
         raise SystemExit("stopped before the canary's check")
+
     monkeypatch.setattr(pm, "check_regression", stop)
     with pytest.raises(SystemExit):
         run(p, f, r)
     monkeypatch.setattr(pm, "check_regression", real)
     canary = stations(p)[0]
-    same = pm.check_regression(p, station=canary.name, member_id=f.alice, workspace_id=WS, rule=RULE,
-                               wiring=wiring_for(template(p, f), canary.name), allow_fakes=True, runner=seeded())
+    same = pm.check_regression(
+        p,
+        station=canary.name,
+        member_id=f.alice,
+        workspace_id=WS,
+        rule=RULE,
+        wiring=wiring_for(template(p, f), canary.name),
+        allow_fakes=True,
+        runner=seeded(),
+    )
     assert same.status == "passed" and same.event.data["episode_s"] == RULE.episode_s
     calls = []
     rep = run(p, f, r, seeded(calls=calls))
@@ -218,8 +268,15 @@ def test_a_check_under_the_same_rule_and_baseline_is_reused(fleet, monkeypatch):
 def test_a_regression_brings_the_station_back_to_what_it_ran_before_not_an_older_good_one(fleet):
     p, f = fleet
     canary = stations(p)[0]
-    pm.promote(p, f.good2, station=canary.name, member_id=f.alice, workspace_id=WS,  # unchecked, by hand
-               wiring=wiring_for(template(p, f), canary.name), allow_fakes=True)
+    pm.promote(
+        p,
+        f.good2,
+        station=canary.name,
+        member_id=f.alice,
+        workspace_id=WS,  # unchecked, by hand
+        wiring=wiring_for(template(p, f), canary.name),
+        allow_fakes=True,
+    )
     r = begin(p, f, f.worse)
     rep = run(p, f, r, seeded(regress={canary.id}))
     assert rep.status == "rolled_back" and rep.not_restored == [], (rep.reasons, rep.not_restored)
@@ -227,8 +284,11 @@ def test_a_regression_brings_the_station_back_to_what_it_ran_before_not_an_older
     began = p.meta.get(Event, ro._eid(r.id, ro.BEGAN_EVENT, "0"))
     assert began.data["stations"][canary.id]["from_checkpoint_id"] == f.good2
     rows = history(p.meta, WS, canary.id).rows
-    assert [(x.action, x.checkpoint_id) for x in rows[-3:]] == [("promote", f.worse), ("rollback", f.good),
-                                                                 ("rollback", f.good2)]
+    assert [(x.action, x.checkpoint_id) for x in rows[-3:]] == [
+        ("promote", f.worse),
+        ("rollback", f.good),
+        ("rollback", f.good2),
+    ]
     assert all(ck == f.good for n, ck in runs(p).items() if n != canary.name)
 
 
@@ -252,6 +312,7 @@ def test_a_station_taken_back_keeps_what_it_ran_as_its_baseline(fleet, monkeypat
             if n["checks"] == 2:
                 raise SystemExit("stopped before t-02's check")
             return real(*a, **k)
+
         monkeypatch.setattr(pm, "check_regression", stop)
         with pytest.raises(SystemExit):
             run(p, f, r)
@@ -262,8 +323,11 @@ def test_a_station_taken_back_keeps_what_it_ran_as_its_baseline(fleet, monkeypat
     assert rep.status == "rolled_back" and rep.not_restored == []
     for s in taken:  # recorded the same way, passed or not: good2 rolled back, good is the good baseline again
         h = history(p.meta, WS, s.id)
-        assert (h.rows[-1].action, h.rows[-1].checkpoint_id, h.rows[-1].previous_checkpoint_id) == \
-            ("rollback", f.good, f.good2)
+        assert (h.rows[-1].action, h.rows[-1].checkpoint_id, h.rows[-1].previous_checkpoint_id) == (
+            "rollback",
+            f.good,
+            f.good2,
+        )
         assert h.last_good(exclude=f.worse) == f.good
     canary = sts[0]
     r2 = begin(p, f, f.worse)
@@ -294,6 +358,7 @@ def test_a_finished_rollback_supersedes_a_stale_end_record(fleet, monkeypatch):
         if kw.get("status") == "rolled_back":
             raise SystemExit("stopped after the end record")
         return real_set(ctx, **kw)
+
     monkeypatch.setattr(pm, "verify_for_station", verify)
     monkeypatch.setattr(ro, "_set", stop)
     with pytest.raises(SystemExit):
@@ -321,6 +386,7 @@ def test_a_restore_killed_before_its_pointer_is_reconciled_when_the_rollback_fin
             hit.append(station_id)
             raise SystemExit("killed between the restore row and the pointer")
         return real(meta, station_id, workspace_id)
+
     monkeypatch.setattr(pm, "_point_station", die)
     r = begin(p, f, f.worse)
     with pytest.raises(SystemExit):
@@ -342,16 +408,25 @@ def test_a_promotion_landing_between_the_stage_read_and_the_claim_is_never_adopt
     def claim(ctx, k, sid, slot):
         if not slipped:  # someone promotes the candidate on the canary right before the rollout claims the row
             name = ctx.name(sid)
-            slipped.append(pm.promote(p, f.good2, station=name, member_id=f.alice, workspace_id=WS,
-                                      wiring=wiring_for(template(p, f), name), allow_fakes=True))
+            slipped.append(
+                pm.promote(
+                    p,
+                    f.good2,
+                    station=name,
+                    member_id=f.alice,
+                    workspace_id=WS,
+                    wiring=wiring_for(template(p, f), name),
+                    allow_fakes=True,
+                )
+            )
         return real(ctx, k, sid, slot)
+
     monkeypatch.setattr(ro, "_claim", claim)
     r = begin(p, f)
     calls = []
     rep = run(p, f, r, seeded(calls=calls))
     canary = stations(p)[0]
     assert rep.status == "halted" and calls == [] and any("moved on" in x for x in rep.reasons), rep.reasons
-    assert slipped[0].id == history(p.meta, WS, canary.id).rows[-1].id and not ro._claims(p.meta, WS, r.id,
-                                                                                            canary.id)
+    assert slipped[0].id == history(p.meta, WS, canary.id).rows[-1].id and not ro._claims(p.meta, WS, r.id, canary.id)
     rep = ro.abort(p, r.id, workspace_id=WS, member_id=f.alice, allow_fakes=True)
     assert runs(p)[canary.name] == f.good2 and rep.not_restored == []  # not the rollout's: untouched

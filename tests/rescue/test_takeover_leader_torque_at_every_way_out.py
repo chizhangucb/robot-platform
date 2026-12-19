@@ -4,6 +4,7 @@ The person holds the leader with its torque off (``correcting``). Whatever ends 
 signal, a stop from another thread, an interrupt, a loop-side fault, the episode's end) leaves System 0 latched or
 stopped, and before this it refused torque on, so a real leader with no hand on it fell. System 0 now takes torque on
 latched or stopped (ADR 0022): every way out writes it once, and the take's last record names it."""
+
 import os
 import signal
 import threading
@@ -93,12 +94,18 @@ WAYS = {
     # way out: (set it up, what the run raises, the take's last record)
     "operator_stop": (lambda r: on_read(r, lambda: r.s0.hold("operator stop")), Stopped, "ended"),
     # the tick itself raises the stop: ``_fault`` holds first, then torque on, then records stopped
-    "stop_in_the_tick": (lambda r: on_read(r, lambda: (r.s0.hold("stop"), raise_(StopLatched("stop")))), Stopped,
-                         "stopped"),
+    "stop_in_the_tick": (
+        lambda r: on_read(r, lambda: (r.s0.hold("stop"), raise_(StopLatched("stop")))),
+        Stopped,
+        "stopped",
+    ),
     "stop_from_another_thread": (lambda r: on_read(r, lambda: stop_from_another_thread(r)), Stopped, "ended"),
     # the handler latches at once; its interrupt lands in the tick or in the loop's next held write
-    "stop_signal": (lambda r: on_read(r, lambda: os.kill(os.getpid(), signal.SIGINT)), KeyboardInterrupt,
-                    ("stopped", "ended")),
+    "stop_signal": (
+        lambda r: on_read(r, lambda: os.kill(os.getpid(), signal.SIGINT)),
+        KeyboardInterrupt,
+        ("stopped", "ended"),
+    ),
     "keyboard_interrupt": (lambda r: on_read(r, lambda: raise_(KeyboardInterrupt())), KeyboardInterrupt, "stopped"),
     "interrupt_in_the_loop": (lambda r: on_robot(r, "observe", KeyboardInterrupt()), KeyboardInterrupt, "ended"),
     "robot_observe_failure": (lambda r: on_robot(r, "observe", OSError("arm bus gone")), OSError, "ended"),

@@ -13,6 +13,7 @@ reply again), ``stall`` (no reply until ``stall_s`` passes or the server closes)
 another identity), ``no_echo`` (no call id), ``extra_frame`` (the reply twice). ``fault_sent`` is the monotonic time
 the faulty reply went out. ``profile=False`` serves openpi as shipped: metadata ``{}``, no echo.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -69,9 +70,17 @@ class FakeOpenpiServer:
 
     FAKE = True
 
-    def __init__(self, policy: Any, keys: Mapping[str, str], *, address: str = "unix",
-                 artifact_sha256: str | None = None, server_version: str | None = SERVER_VERSION,
-                 profile: bool = True, actions_dtype: str = "float64"):
+    def __init__(
+        self,
+        policy: Any,
+        keys: Mapping[str, str],
+        *,
+        address: str = "unix",
+        artifact_sha256: str | None = None,
+        server_version: str | None = SERVER_VERSION,
+        profile: bool = True,
+        actions_dtype: str = "float64",
+    ):
         self.policy = policy
         self.keys = dict(keys)
         self.address = address
@@ -272,8 +281,11 @@ def main(argv: list[str] | None = None) -> int:
     server._srv.shutdown()
     with contextlib.suppress(OSError):
         os.unlink(a.socket)
-    print(f"fake openpi server done: {server.calls} calls, {server.connections} connections, fault sent at "
-          f"{server.fault_sent}", flush=True)
+    print(
+        f"fake openpi server done: {server.calls} calls, {server.connections} connections, fault sent at "
+        f"{server.fault_sent}",
+        flush=True,
+    )
     return 0
 
 

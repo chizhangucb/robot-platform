@@ -1,4 +1,5 @@
 """The sequential test: boundaries by hand, scalar and array forms agree, simulated error rates."""
+
 import math
 
 import numpy as np

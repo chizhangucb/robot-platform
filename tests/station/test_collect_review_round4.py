@@ -11,6 +11,7 @@
 Each test here failed before the fix. The sweep sends a real Ctrl-C at every line of the guarded write path of a
 real collect run, before, inside and after the hold.
 """
+
 import contextlib
 import os
 import signal
@@ -70,8 +71,9 @@ def _stations():
 
 
 def collect(p, **kw):
-    args = dict(teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True,
-                threaded=False)
+    args = dict(
+        teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True, threaded=False
+    )
     return collect_sim_session(p, SimWiring(control_hz=50.0), **{**args, **kw})
 
 
@@ -140,9 +142,15 @@ def _stalled_stop(tmp_path, sig):
     assert sets, "the latch was never set"
     stamp = sets[0]
     events = [e["type"] for e in SessionReader(rig.path).events()]
-    return {"ms": (stamp["t_ns"] - seen["t_kill"]) / 1e6, "stalled": seen["stalled"], "reason": stamp["reason"],
-            "before": seen["commands"], "after": rig.s0.counts["commands"], "ended": ended,
-            "recorded": "stop_latch" in events}
+    return {
+        "ms": (stamp["t_ns"] - seen["t_kill"]) / 1e6,
+        "stalled": seen["stalled"],
+        "reason": stamp["reason"],
+        "before": seen["commands"],
+        "after": rig.s0.counts["commands"],
+        "ended": ended,
+        "recorded": "stop_latch" in events,
+    }
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
@@ -162,9 +170,11 @@ def test_a_stop_signal_mid_stalled_write_latches_at_once_and_the_arm_gets_nothin
             signal.signal(signal.SIGTERM, old)
     ms = sorted(r["ms"] for r in runs)
     name = signal.Signals(sig).name
-    print(f"\n{name} mid stalled write, {n_load} spinning processes, load average {load[0]:.2f} {load[1]:.2f} "
-          f"{load[2]:.2f}: latch after {ms[0]:.3f} ms min, {ms[len(ms) // 2]:.3f} ms median, {ms[-1]:.3f} ms max "
-          f"over {len(runs)} runs")
+    print(
+        f"\n{name} mid stalled write, {n_load} spinning processes, load average {load[0]:.2f} {load[1]:.2f} "
+        f"{load[2]:.2f}: latch after {ms[0]:.3f} ms min, {ms[len(ms) // 2]:.3f} ms median, {ms[-1]:.3f} ms max "
+        f"over {len(runs)} runs"
+    )
     for r in runs:
         assert r["stalled"], "the latch waited for the stalled write"
         assert r["reason"] == f"operator stop: {name}"
@@ -259,9 +269,16 @@ def test_nested_holds_raise_the_interrupt_once_after_the_outermost():
 
 
 def _meta(sid=None):
-    return SessionMeta(session_id=sid or new_id("ses"), workspace_id=WS, station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="teleop", planner_adapter="none",
-                       started_at_ns=1_000_000_000)
+    return SessionMeta(
+        session_id=sid or new_id("ses"),
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ab" * 32,
+        mode="teleop",
+        planner_adapter="none",
+        started_at_ns=1_000_000_000,
+    )
 
 
 class _Cut:
@@ -303,6 +320,7 @@ def _line_sigint(code, nth=1):
                     hit.append(frame.f_lineno)
                     os.kill(os.getpid(), signal.SIGINT)
             return line
+
         return line
 
     return trace, hit
@@ -417,8 +435,15 @@ def _missing_data(path):
     return out
 
 
-WATCH = ("rplat/station/loop.py", "rplat/data/session.py", "rplat/adapters/mcap_io.py", "rplat/stop_signals.py",
-         "mcap/writer.py", "mcap/records.py", "mcap/data_stream.py")
+WATCH = (
+    "rplat/station/loop.py",
+    "rplat/data/session.py",
+    "rplat/adapters/mcap_io.py",
+    "rplat/stop_signals.py",
+    "mcap/writer.py",
+    "mcap/records.py",
+    "mcap/data_stream.py",
+)
 #: in loop.py, only the guarded write path: the guard and the tick's records
 LOOP_PATH = {"call", "fail", "_fail", "__getattr__", "_record_step", "_event", "on_system0_event"}
 RECORD_STEP = ControlLoop._record_step.__code__
@@ -460,8 +485,11 @@ class _Sweep:
             return None
         if event == "line":
             held = stop_signals.holding()
-            key = (f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}", "held" if held else "unheld",
-                   _op(frame))
+            key = (
+                f"{frame.f_code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}",
+                "held" if held else "unheld",
+                _op(frame),
+            )
             self.lines.append(key)
             if key == self.at:
                 self.window, self.where, self.held = 2, key, held
@@ -522,11 +550,13 @@ def test_a_ctrl_c_at_every_line_of_the_guarded_write_path_never_indexes_a_file_m
         unheld += not tr.held
         indexed += n_indexed > 0
         refused += n_indexed == 0
-    print(f"\nsweep: {len(points)} points (line, hold or not, guarded write) on one tick's guarded write path "
-          f"({len(count.lines)} line events; by file {', '.join(f'{k} {v}' for k, v in sorted(by_file.items()))}; "
-          f"by write {', '.join(f'{k} {v}' for k, v in sorted(by_op.items()))}); {held} landed inside a hold, {unheld} "
-          f"before or after one; {indexed} runs indexed a file, {refused} indexed none; {len(bad)} indexed files "
-          f"missing data; {retried} reruns; {time.monotonic() - t0:.1f} s, load average {os.getloadavg()[0]:.2f}")
+    print(
+        f"\nsweep: {len(points)} points (line, hold or not, guarded write) on one tick's guarded write path "
+        f"({len(count.lines)} line events; by file {', '.join(f'{k} {v}' for k, v in sorted(by_file.items()))}; "
+        f"by write {', '.join(f'{k} {v}' for k, v in sorted(by_op.items()))}); {held} landed inside a hold, {unheld} "
+        f"before or after one; {indexed} runs indexed a file, {refused} indexed none; {len(bad)} indexed files "
+        f"missing data; {retried} reruns; {time.monotonic() - t0:.1f} s, load average {os.getloadavg()[0]:.2f}"
+    )
     assert bad == [], bad[:5]
     assert unfired == [], unfired
     assert held > 0 and unheld > 0 and indexed > 0
@@ -555,7 +585,7 @@ def test_a_ctrl_c_on_the_markers_first_line_is_held_through_it_and_latches_the_s
     out = got.value.result
     assert out.file_state == FILE_INDEXED
     types = [e["type"] for e in SessionReader(out.path).events()]
-    assert WHOLE in types and "stop_latch" not in types[types.index(WHOLE):]
+    assert WHOLE in types and "stop_latch" not in types[types.index(WHOLE) :]
     assert "refused after the recording was marked whole (not in the file): event stop_latch" in out.stopped
     assert _missing_data(out.path) == []
 
@@ -594,8 +624,14 @@ def _kept(path):
 def test_a_chunk_close_that_fails_after_its_chunk_reached_the_file_is_never_sealed_over(tmp_path):
     """Grok's probe: ENOSPC on the message index right after a commit's chunk record is in the file."""
     t = [1_000_000_000]
-    w = SessionWriter(tmp_path / "o.mcap", _meta(), clock_ns=lambda: t[0], commit_wait_s=10.0, chunk_seconds=100.0,
-                      chunk_bytes=1 << 30)
+    w = SessionWriter(
+        tmp_path / "o.mcap",
+        _meta(),
+        clock_ns=lambda: t[0],
+        commit_wait_s=10.0,
+        chunk_seconds=100.0,
+        chunk_bytes=1 << 30,
+    )
     w.add_arm("follower", ["elbow"], 50.0)
     w.begin_episode(new_id("ep"), source="sim", t_ns=t[0])
     acked = []
@@ -654,6 +690,7 @@ def _fault_run(path, at):
                 hit.append(name)
                 raise OSError(28, f"No space left on device (injected in {name})")
             return fn(*a)
+
         return call
 
     blob.write, blob.flush = faulty("write", real["write"]), faulty("flush", real["flush"])
@@ -685,8 +722,15 @@ def _fault_run(path, at):
                 put("/arm/follower/joint_states", "joint_states", "follower", t[0], [0.1 * k, 0.2])
                 put("/camera/cam/image/compressed", "image", "cam", t[0], b"\xff\xd8" + bytes(200))
                 put("/arm/follower/action/commanded", "action_commanded", "follower", t[0], [0.1, 0.2])
-                put("/arm/follower/control_step", "control_step", "follower", t[0], k, control_source="human",
-                    takeover_phase="none")
+                put(
+                    "/arm/follower/control_step",
+                    "control_step",
+                    "follower",
+                    t[0],
+                    k,
+                    control_source="human",
+                    takeover_phase="none",
+                )
             put(None, "end_episode", "finished", t_ns=t[0])
             t[0] += 33_000_000
             put("/arm/follower/joint_states", "joint_states", "follower", t[0], [0.0, 0.0])
@@ -736,8 +780,10 @@ def test_a_full_disk_at_any_file_write_never_loses_a_written_sample(tmp_path):
             bad.append((at, hit, how, f"commits counted done but not kept: {sorted(done - commits)}"))
         if ended.indexable and how != "sealed":
             bad.append((at, hit, "indexable but not sealed"))
-    print(f"\nfault sweep: {total} file writes, flushes and fsyncs after setup, each failed once "
-          f"({', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))}): {sealed} sealed, {recovered} left unsealed "
-          f"and recovered, {len(bad)} bad; {never} samples acked into a chunk the full disk refused (never on disk)")
+    print(
+        f"\nfault sweep: {total} file writes, flushes and fsyncs after setup, each failed once "
+        f"({', '.join(f'{k} {v}' for k, v in sorted(kinds.items()))}): {sealed} sealed, {recovered} left unsealed "
+        f"and recovered, {len(bad)} bad; {never} samples acked into a chunk the full disk refused (never on disk)"
+    )
     assert bad == [], bad[:5]
     assert recovered > 0

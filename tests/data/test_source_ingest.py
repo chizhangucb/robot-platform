@@ -1,4 +1,5 @@
 """The sink every data source writes through: it refuses what is not honest and keeps no half-written session."""
+
 import math
 from pathlib import Path
 
@@ -25,13 +26,22 @@ def ep(n=10, *, role="arm", source="real", control="human", names=None, mutate=N
     frames = []
     for i in range(n):
         q = np.array([0.01 * i, 0.02 * i, 0.03 * i])
-        f = dict(time_ns=i * 33_333_333, observations={f"{role}/joint_states": q}, control_source=control,
-                 action=tuple(q + 0.01))
+        f = dict(
+            time_ns=i * 33_333_333,
+            observations={f"{role}/joint_states": q},
+            control_source=control,
+            action=tuple(q + 0.01),
+        )
         if mutate:
             mutate(i, f)
         frames.append(SourceFrame(**f))
-    return SourceEpisode(source=source, frames=tuple(frames), action_names=names or tuple(f"{role}/{j}" for j in J),
-                         task="t", rights={"license": "mit", "origin": "test"})
+    return SourceEpisode(
+        source=source,
+        frames=tuple(frames),
+        action_names=names or tuple(f"{role}/{j}" for j in J),
+        task="t",
+        rights={"license": "mit", "origin": "test"},
+    )
 
 
 def run(tmp_path, episodes, **kw):
@@ -54,21 +64,28 @@ def test_a_sim_episode_makes_a_sim_session_unless_the_mode_is_given(tmp_path):
     abandon([w, w2])
 
 
-@pytest.mark.parametrize("what,mutate", [
-    ("non-finite", lambda i, f: f.update(action=(float("nan"), 0.0, 0.0)) if i == 4 else None),
-    ("non-finite", lambda i, f: f.update(action=(0.0, math.inf, 0.0)) if i == 4 else None),
-    ("non-finite", lambda i, f: f["observations"].update({"arm/joint_states": np.array([0.0, float("nan"), 0.0])})
-     if i == 4 else None),
-    ("shape", lambda i, f: f.update(action=(0.0, 0.0)) if i == 4 else None),
-    ("shape", lambda i, f: f["observations"].update({"arm/joint_states": np.zeros(4)}) if i == 4 else None),
-    ("shape", lambda i, f: f["observations"].update({"arm/joint_states": np.zeros((3, 1))}) if i == 4 else None),
-    ("no action", lambda i, f: f.update(action=None) if i == 4 else None),
-    ("no arm/joint_states", lambda i, f: f.update(observations={}) if i == 4 else None),
-    ("unknown control source", lambda i, f: f.update(control_source="hand") if i == 4 else None),
-    ("does not rise", lambda i, f: f.update(time_ns=3 * 33_333_333) if i == 4 else None),
-    ("does not rise", lambda i, f: f.update(time_ns=0) if i == 4 else None),
-    ("bad time", lambda i, f: f.update(time_ns=-5) if i == 0 else None),
-])
+@pytest.mark.parametrize(
+    "what,mutate",
+    [
+        ("non-finite", lambda i, f: f.update(action=(float("nan"), 0.0, 0.0)) if i == 4 else None),
+        ("non-finite", lambda i, f: f.update(action=(0.0, math.inf, 0.0)) if i == 4 else None),
+        (
+            "non-finite",
+            lambda i, f: (
+                f["observations"].update({"arm/joint_states": np.array([0.0, float("nan"), 0.0])}) if i == 4 else None
+            ),
+        ),
+        ("shape", lambda i, f: f.update(action=(0.0, 0.0)) if i == 4 else None),
+        ("shape", lambda i, f: f["observations"].update({"arm/joint_states": np.zeros(4)}) if i == 4 else None),
+        ("shape", lambda i, f: f["observations"].update({"arm/joint_states": np.zeros((3, 1))}) if i == 4 else None),
+        ("no action", lambda i, f: f.update(action=None) if i == 4 else None),
+        ("no arm/joint_states", lambda i, f: f.update(observations={}) if i == 4 else None),
+        ("unknown control source", lambda i, f: f.update(control_source="hand") if i == 4 else None),
+        ("does not rise", lambda i, f: f.update(time_ns=3 * 33_333_333) if i == 4 else None),
+        ("does not rise", lambda i, f: f.update(time_ns=0) if i == 4 else None),
+        ("bad time", lambda i, f: f.update(time_ns=-5) if i == 0 else None),
+    ],
+)
 def test_a_bad_frame_is_refused_before_anything_is_written(tmp_path, what, mutate):
     with pytest.raises(SinkRefused, match=what):
         run(tmp_path, [ep(mutate=mutate)])
@@ -94,8 +111,15 @@ def test_joint_order_that_changes_between_episodes_is_refused(tmp_path):
         run(tmp_path, [ep(), other])
 
 
-@pytest.mark.parametrize("kw,match", [({"nominal_hz": 0}, "rate"), ({"nominal_hz": float("nan")}, "rate"),
-                                      ({"nominal_hz": -1}, "rate"), ({"group": "tree"}, "group")])
+@pytest.mark.parametrize(
+    "kw,match",
+    [
+        ({"nominal_hz": 0}, "rate"),
+        ({"nominal_hz": float("nan")}, "rate"),
+        ({"nominal_hz": -1}, "rate"),
+        ({"group": "tree"}, "group"),
+    ],
+)
 def test_bad_settings_are_refused(tmp_path, kw, match):
     args = {"nominal_hz": HZ, "group": "episode"} | kw
     with pytest.raises((SinkRefused, ValueError), match=match):

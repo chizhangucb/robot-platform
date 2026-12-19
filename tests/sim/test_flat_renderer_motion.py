@@ -4,6 +4,7 @@ The integrity gate treats identical camera frames while the arm is commanded to 
 session drawn by the flat renderer must not hold any camera still while the arm moves. A still arm gives identical
 frames, which is expected and not a fault.
 """
+
 import numpy as np
 import pytest
 from cells import renderer

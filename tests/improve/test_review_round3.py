@@ -7,6 +7,7 @@ The ruling: the record is stored only if no rights record of any trained episode
 written at any time since the first read. Each read takes every copy's write marker (meta row version, count of index
 label rows), and the last check and the insert are one step under the locks rights writes take.
 """
+
 import fcntl
 from pathlib import Path
 from typing import Any
@@ -66,10 +67,24 @@ def admin_of(meta: Any, workspace_id: str) -> str:
     if meta.try_get(Member, mem) is None:
         if meta.try_get(Workspace, workspace_id) is None:
             meta.put(Workspace(id=workspace_id, workspace_id=workspace_id, name="test workspace"))
-        meta.put(Member(id=mem, workspace_id=workspace_id, kind="person", display_name="admin@example.com",
-                        login_subject="test-admin"))
-        meta.put(Role(id=derived_id("role", mem, "admin"), workspace_id=workspace_id, member_id=mem, name="admin",
-                      granted_by=mem))
+        meta.put(
+            Member(
+                id=mem,
+                workspace_id=workspace_id,
+                kind="person",
+                display_name="admin@example.com",
+                login_subject="test-admin",
+            )
+        )
+        meta.put(
+            Role(
+                id=derived_id("role", mem, "admin"),
+                workspace_id=workspace_id,
+                member_id=mem,
+                name="admin",
+                granted_by=mem,
+            )
+        )
     return mem
 
 
@@ -87,8 +102,13 @@ def write_rights(trained: Any, eid: str, source: str, value: str) -> None:
 
 
 def train(trained: Any, compute: Compute, **over: Any) -> Any:
-    return cp.train_checkpoint(trained.platform, revision_id=trained.revised.revision.id,
-                               recipe=recipe(**over), member_id=trained.member, compute=compute)
+    return cp.train_checkpoint(
+        trained.platform,
+        revision_id=trained.revised.revision.id,
+        recipe=recipe(**over),
+        member_id=trained.member,
+        compute=compute,
+    )
 
 
 def assert_failed_with_no_record(trained: Any, err: Any, eid: str, before_jobs: set, before_cks: set) -> None:
@@ -130,8 +150,9 @@ def test_a_rights_write_after_the_last_read_fails_the_job(trained, monkeypatch, 
 
 @pytest.mark.parametrize("run", sorted(RUNS))
 @pytest.mark.parametrize("source", ["meta", "index_read"])
-def test_a_rights_change_during_the_existing_checkpoint_lookup_fails_the_job(trained, monkeypatch, tmp_path, run,
-                                                                             source):
+def test_a_rights_change_during_the_existing_checkpoint_lookup_fails_the_job(
+    trained, monkeypatch, tmp_path, run, source
+):
     """Grok's probe: ``no_train`` set through the same store, in the same thread, inside ``try_get(Checkpoint)``
     (the reuse lookup, after every earlier read). ``index_read``: Codex's form, the index copy read as ``no_train``
     from then on (no index write can run here: the record step holds the index lock). The lookup runs first in the
@@ -152,8 +173,13 @@ def test_a_rights_change_during_the_existing_checkpoint_lookup_fails_the_job(tra
 
                 def episode(self, key):
                     got = read(self, key)
-                    return got if key != eid else got.model_copy(update={"rights": got.rights.model_copy(
-                        update={"restrictions": ("no_train",)})})
+                    return (
+                        got
+                        if key != eid
+                        else got.model_copy(
+                            update={"rights": got.rights.model_copy(update={"restrictions": ("no_train",)})}
+                        )
+                    )
 
                 monkeypatch.setattr(Index, "episode", episode)
             wrote.append(id)
@@ -203,8 +229,7 @@ def test_rights_revoked_for_the_whole_job_then_put_back_fail_the_job(trained, mo
 
 
 @pytest.mark.parametrize("source", SOURCES)
-def test_a_rights_write_inside_the_record_step_waits_until_the_record_is_stored(trained, monkeypatch, tmp_path,
-                                                                                source):
+def test_a_rights_write_inside_the_record_step_waits_until_the_record_is_stored(trained, monkeypatch, tmp_path, source):
     """A rights write tried at the moment the checkpoint row is inserted, after every check: it cannot land in
     between. The hook tries it without waiting (SQLite busy timeout 0, a non-blocking lock on the index's lock file),
     so the test needs no sleep: before the fix it landed, now it finds the lock held and lands after the commit."""
@@ -259,8 +284,9 @@ def test_a_write_to_an_episode_outside_the_revision_does_not_refuse(trained, mon
     """The markers are per episode: rights written on data training does not use refuse nothing."""
     meta = trained.platform.meta
     used = {e.id for e in training_view(datasets(trained.platform), trained.revised.revision).episodes}
-    other = Episode.model_validate({**meta.get(Episode, first_episode(trained)).model_dump(), "id": new_id("ep"),
-                                    "index": 99})
+    other = Episode.model_validate(
+        {**meta.get(Episode, first_episode(trained)).model_dump(), "id": new_id("ep"), "index": 99}
+    )
     meta.put(other)
     assert other.id not in used
     compute = Compute(tmp_path / "jobs", on_wait=lambda: write_rights(trained, other.id, "meta", "no_train"))

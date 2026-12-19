@@ -1,4 +1,5 @@
 """PR 26 review round 2: every guard sits right before the action it guards. Each finding and probe as a test."""
+
 import dataclasses
 import inspect
 import sys
@@ -75,10 +76,25 @@ def _force_rig(tmp_path, delays):
         r.clock.tick(delays(n["reads"]))
         return 0.0
 
-    s0 = System0(r.robot, limits_from_profile(profile, r.robot.equipment()), station_id=r.s0.station_id,
-                 workspace_id=r.s0.workspace_id, clock_ns=r.clock.mono_ns, force=force)
-    loop = ControlLoop(robot=r.robot, system0=s0, policy=Counting(), writer=r.writer, profile=profile,
-                       settings=r.loop.settings, clock=r.clock, checkpoint=r.loop.checkpoint, threaded=False)
+    s0 = System0(
+        r.robot,
+        limits_from_profile(profile, r.robot.equipment()),
+        station_id=r.s0.station_id,
+        workspace_id=r.s0.workspace_id,
+        clock_ns=r.clock.mono_ns,
+        force=force,
+    )
+    loop = ControlLoop(
+        robot=r.robot,
+        system0=s0,
+        policy=Counting(),
+        writer=r.writer,
+        profile=profile,
+        settings=r.loop.settings,
+        clock=r.clock,
+        checkpoint=r.loop.checkpoint,
+        threaded=False,
+    )
     loop.setup()
     return r, loop, n
 
@@ -227,8 +243,20 @@ def test_a_push_before_the_opening_row_blocks_it(tmp_path):
 # ---------------------------------------------------------------- 3. the switch interval always comes back
 
 
-FAULTS = ["normal", "scene", "read", "command", "finish", "pose", "warmup", "reset", "start", "stop",
-          "clock_before_try", "stop_clock"]
+FAULTS = [
+    "normal",
+    "scene",
+    "read",
+    "command",
+    "finish",
+    "pose",
+    "warmup",
+    "reset",
+    "start",
+    "stop",
+    "clock_before_try",
+    "stop_clock",
+]
 
 
 @pytest.mark.parametrize("fault", FAULTS)
@@ -307,25 +335,42 @@ def test_a_reply_that_arrives_after_the_episode_is_recorded_on_close_and_marked_
                 started.set()
                 assert release.wait(5)
             ch = super().infer(i)
-            return ch.model_copy(update={"predicted_states": PredictedStates(
-                names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)})
+            return ch.model_copy(
+                update={"predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data)}
+            )
 
     clock = RealClock()
     robot = slots.create("robot", "sim6", role=ROLE, control_hz=RATE, clock=clock.seconds)
     robot.connect()
     profile = safety_profile(robot.equipment(), {"safe_pose": HOME})
-    sm = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                     snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim", planner_adapter="none",
-                     started_at_ns=clock.mono_ns() + clock.offset_ns)
+    sm = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        planner_adapter="none",
+        started_at_ns=clock.mono_ns() + clock.offset_ns,
+    )
     path = tmp_path / "s.mcap"
     writer = SessionWriter(path, sm, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
-    s0 = System0(robot, limits_from_profile(profile, robot.equipment()), station_id=sm.station_id,
-                 workspace_id=sm.workspace_id)
+    s0 = System0(
+        robot, limits_from_profile(profile, robot.equipment()), station_id=sm.station_id, workspace_id=sm.workspace_id
+    )
     p = Slow()
     ck = checkpoint_for(p, "test", 5, task_id=new_id("task"), workspace_id=sm.workspace_id)
-    loop = ControlLoop(robot=robot, system0=s0, policy=p, writer=writer, profile=profile, clock=clock,
-                       checkpoint=ck, settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=0.2),
-                       threaded=True)
+    loop = ControlLoop(
+        robot=robot,
+        system0=s0,
+        policy=p,
+        writer=writer,
+        profile=profile,
+        clock=clock,
+        checkpoint=ck,
+        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=0.2),
+        threaded=True,
+    )
     loop.setup()
     try:
         loop.run_episode(ic())
@@ -357,8 +402,12 @@ def test_replies_left_from_an_episode_are_recorded_before_the_next_reset(tmp_pat
     # an extra reply that came back after the last tick (as a slow call would)
     from rplat.slots import PolicyInput
 
-    r.loop.executor.request(PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}), obs_ns=r.loop._now(),
-                            anchor=np.zeros(6), consumed=())
+    r.loop.executor.request(
+        PolicyInput(observations={f"{ROLE}/joint_states": np.zeros(6)}),
+        obs_ns=r.loop._now(),
+        anchor=np.zeros(6),
+        consumed=(),
+    )
     extra = r.loop.executor._calls[-1].call_id
     r.loop.run_episode(ic())
     r.writer.close()
@@ -383,15 +432,25 @@ def test_a_first_reply_after_its_timeout_never_opens_the_episode(tmp_path):
 # ---------------------------------------------------------------- reviewer probes kept as tests
 
 
-@pytest.mark.parametrize("key,value", [("max_speed", 0.01), ("max_step", 0.001), ("watchdog_s", 0.2),
-                                       ("safe_pose_tol", 0.001)])
+@pytest.mark.parametrize(
+    "key,value", [("max_speed", 0.01), ("max_step", 0.001), ("watchdog_s", 0.2), ("safe_pose_tol", 0.001)]
+)
 def test_a_profile_other_than_system0s_is_refused(tmp_path, key, value):
     r = rig(tmp_path, Counting(), episode_s=0.06)
     profile = safety_profile(r.robot.equipment(), {"safe_pose": HOME, key: value})
     try:
         with pytest.raises(LoadRefused, match="other limits"):
-            ControlLoop(robot=r.robot, system0=r.s0, policy=r.loop.policy, writer=r.writer, profile=profile,
-                        settings=r.loop.settings, clock=r.clock, checkpoint=r.loop.checkpoint, threaded=False)
+            ControlLoop(
+                robot=r.robot,
+                system0=r.s0,
+                policy=r.loop.policy,
+                writer=r.writer,
+                profile=profile,
+                settings=r.loop.settings,
+                clock=r.clock,
+                checkpoint=r.loop.checkpoint,
+                threaded=False,
+            )
     finally:
         r.loop.close()
         r.writer.close()

@@ -2,6 +2,7 @@
 
 Each screen renders the records the command line made (``screens`` in ``conftest.py``), fits a phone, shows model
 text only quoted and cut short, reads one workspace only, and says what does not check instead of hiding it."""
+
 from __future__ import annotations
 
 import re
@@ -25,8 +26,7 @@ def ids(site):
     """The records the screens show, by what they are."""
     from rplat.agent.experimenter import START_EVENT
     from rplat.eval.acceptance import EVENT as REPORT
-    from rplat.schema import (Checkpoint, Comparison, DatasetRevision, Event, Rollout, Station, Task, Template,
-                              TrialPlan)
+    from rplat.schema import Checkpoint, Comparison, DatasetRevision, Event, Rollout, Station, Task, Template, TrialPlan
 
     m = site.plat.meta
 
@@ -43,13 +43,21 @@ def ids(site):
     reviewed = {e.data["sha256"] for e in mine(Event, type=EV_REVIEWED)}
     motions = sorted(e.data["sha256"] for e in mine(Event, type=EV_SUBMITTED))
     return {
-        "stations": stations, "sim6": stations["sim6"], "cell01": stations["sim cell-01"],
-        "task": mine(Task)[0].id, "template": mine(Template)[0].id, "rollout": mine(Rollout)[0].id,
+        "stations": stations,
+        "sim6": stations["sim6"],
+        "cell01": stations["sim cell-01"],
+        "task": mine(Task)[0].id,
+        "template": mine(Template)[0].id,
+        "rollout": mine(Rollout)[0].id,
         "plan": next(p.id for p in mine(TrialPlan) if p.id in fleet_plans),
-        "run": mine(Event, type=START_EVENT)[0].id, "report": mine(Event, type=REPORT)[0].id,
-        "checkpoint": mine(Checkpoint)[0].id, "revision": mine(DatasetRevision)[0].id,
-        "comparison": mine(Comparison)[0].id, "session": sessions[0],
-        "motion": next(m for m in motions if m in reviewed), "motion2": next(m for m in motions if m not in reviewed),
+        "run": mine(Event, type=START_EVENT)[0].id,
+        "report": mine(Event, type=REPORT)[0].id,
+        "checkpoint": mine(Checkpoint)[0].id,
+        "revision": mine(DatasetRevision)[0].id,
+        "comparison": mine(Comparison)[0].id,
+        "session": sessions[0],
+        "motion": next(m for m in motions if m in reviewed),
+        "motion2": next(m for m in motions if m not in reviewed),
     }
 
 
@@ -162,8 +170,11 @@ def test_model_text_reaches_a_page_quoted_escaped_and_cut_short(screens):
     longer than a line. On the page each is one quoted excerpt, cut at the fence's limit, and never markup."""
     c = screens.client("eng")
     x = ids(screens)
-    for path in (f"/web/workspaces/{WS}/experiments/{x['run']}", f"/web/workspaces/{WS}/agent/calls",
-                 f"/web/workspaces/{WS}/agent/motion/{x['motion2']}"):
+    for path in (
+        f"/web/workspaces/{WS}/experiments/{x['run']}",
+        f"/web/workspaces/{WS}/agent/calls",
+        f"/web/workspaces/{WS}/agent/motion/{x['motion2']}",
+    ):
         text = c.get(path, headers=HTML).text
         assert "<script>" not in text and "<img src=x" not in text, path
         assert "&lt;script&gt;" in text, path
@@ -187,18 +198,44 @@ def _plant_other_workspace(site):
     from rplat.agent.motion import EV_SUBMITTED
     from rplat.agent.server import CHANNEL_EVENT
     from rplat.eval.acceptance import EVENT as REPORT
-    from rplat.schema import (Checkpoint, DatasetRevision, Event, Judge, Recipe, Rollout, Site, Station, Task,
-                              Template, TrainingJob, TrialPlan, is_id, new_id)
+    from rplat.schema import (
+        Checkpoint,
+        DatasetRevision,
+        Event,
+        Judge,
+        Recipe,
+        Rollout,
+        Site,
+        Station,
+        Task,
+        Template,
+        TrainingJob,
+        TrialPlan,
+        is_id,
+        new_id,
+    )
 
     m = site.plat.meta
     copies: dict[str, str] = {}
     planted = []
-    for cls, prefix, kw in ((Site, "site", {}), (Template, "tpl", {}), (Station, "sta", {}), (Judge, "jdg", {}),
-                            (Task, "task", {}), (Recipe, "rcp", {}), (DatasetRevision, "ds", {}),
-                            (TrainingJob, "job", {}), (Checkpoint, "ck", {}), (TrialPlan, "tp", {}),
-                            (Rollout, "ro", {}), (Event, "ev", {"type": START_EVENT}), (Event, "ev", {"type": REPORT}),
-                            (Event, "ev", {"type": CHANNEL_EVENT}), (Event, "ev", {"type": "fleet_run"}),
-                            (Event, "ev", {"type": EV_SUBMITTED})):
+    for cls, prefix, kw in (
+        (Site, "site", {}),
+        (Template, "tpl", {}),
+        (Station, "sta", {}),
+        (Judge, "jdg", {}),
+        (Task, "task", {}),
+        (Recipe, "rcp", {}),
+        (DatasetRevision, "ds", {}),
+        (TrainingJob, "job", {}),
+        (Checkpoint, "ck", {}),
+        (TrialPlan, "tp", {}),
+        (Rollout, "ro", {}),
+        (Event, "ev", {"type": START_EVENT}),
+        (Event, "ev", {"type": REPORT}),
+        (Event, "ev", {"type": CHANNEL_EVENT}),
+        (Event, "ev", {"type": "fleet_run"}),
+        (Event, "ev", {"type": EV_SUBMITTED}),
+    ):
         src = next(r for r in m.find(cls, **kw) if r.workspace_id == WS)
         d = {**src.model_dump(), "id": new_id(prefix), "workspace_id": OTHER}
 
@@ -239,10 +276,15 @@ def test_a_member_never_sees_another_workspaces_records_on_a_new_screen(fresh_sc
     from rplat.eval.acceptance import EVENT as REPORT
 
     by_kind = {r.id.split("_")[0]: r.id for r in planted}
-    asks = [f"/workspaces/{WS}/tasks/{by_kind['task']}", f"/workspaces/{WS}/checkpoints/{by_kind['ck']}",
-            f"/workspaces/{WS}/datasets/{by_kind['ds']}", f"/workspaces/{WS}/rollouts/{by_kind['ro']}",
-            f"/workspaces/{WS}/fleet/runs/{by_kind['tp']}", f"/workspaces/{WS}/stations/{by_kind['sta']}/twin",
-            f"/workspaces/{WS}/stations/{by_kind['sta']}/changeover"]
+    asks = [
+        f"/workspaces/{WS}/tasks/{by_kind['task']}",
+        f"/workspaces/{WS}/checkpoints/{by_kind['ck']}",
+        f"/workspaces/{WS}/datasets/{by_kind['ds']}",
+        f"/workspaces/{WS}/rollouts/{by_kind['ro']}",
+        f"/workspaces/{WS}/fleet/runs/{by_kind['tp']}",
+        f"/workspaces/{WS}/stations/{by_kind['sta']}/twin",
+        f"/workspaces/{WS}/stations/{by_kind['sta']}/changeover",
+    ]
     asks += [f"/workspaces/{WS}/experiments/{r.id}" for r in planted if getattr(r, "type", None) == START_EVENT]
     asks += [f"/workspaces/{WS}/acceptance/{r.id}" for r in planted if getattr(r, "type", None) == REPORT]
     assert len(asks) == 9
@@ -282,10 +324,20 @@ def new_routes(app) -> list[tuple[str, list[str]]]:
 
 
 def _filled(path: str, x: dict) -> str:
-    fill = {"workspace_id": WS, "station_id": x["sim6"], "plan_id": x["plan"], "rollout_id": x["rollout"],
-            "run_id": x["run"], "report_id": x["report"], "task_id": x["task"], "checkpoint_id": x["checkpoint"],
-            "comparison_id": x["comparison"], "session_id": x["session"], "revision_id": x["revision"],
-            "sha": x["motion"]}
+    fill = {
+        "workspace_id": WS,
+        "station_id": x["sim6"],
+        "plan_id": x["plan"],
+        "rollout_id": x["rollout"],
+        "run_id": x["run"],
+        "report_id": x["report"],
+        "task_id": x["task"],
+        "checkpoint_id": x["checkpoint"],
+        "comparison_id": x["comparison"],
+        "session_id": x["session"],
+        "revision_id": x["revision"],
+        "sha": x["motion"],
+    }
     return re.sub(r"\{(\w+)\}", lambda m: fill[m.group(1)], path)
 
 
@@ -307,8 +359,9 @@ def test_an_operators_pages_link_nothing_it_cannot_open(screens):
     pages = crawl(screens.client("op"))
     assert {s for s, _ in pages.values()} == {200}, {p: s for p, (s, _) in pages.items() if s != 200}
     assert any("/fleet" in p for p in pages) and any("/rollouts/" in p for p in pages)
-    assert not any(p.startswith(f"/web/workspaces/{WS}/define") or p.startswith(f"/web/workspaces/{WS}/experiments")
-                   for p in pages)
+    assert not any(
+        p.startswith(f"/web/workspaces/{WS}/define") or p.startswith(f"/web/workspaces/{WS}/experiments") for p in pages
+    )
 
 
 # ---------------------------------------------------------------- what does not check is said, never hidden
@@ -352,8 +405,7 @@ def test_an_accepted_report_whose_document_changed_is_shown_not_accepted(fresh_s
     assert "NOT ACCEPTED" in page and "no longer has the bytes" in page
 
 
-@pytest.mark.parametrize("data", [{"written": False}, {"written": None}, {"accepted": "yes"},
-                                  {"verdict": "Accepted"}])
+@pytest.mark.parametrize("data", [{"written": False}, {"written": None}, {"accepted": "yes"}, {"verdict": "Accepted"}])
 def test_a_report_that_does_not_say_exactly_accepted_and_written_is_not_accepted(fresh_screens, data):
     site = fresh_screens
     x = ids(site)
@@ -399,8 +451,9 @@ def test_an_experiment_whose_records_do_not_check_is_refused_by_name(fresh_scree
     site = fresh_screens
     x = ids(site)
     ev = site.plat.meta.get(Event, x["run"])
-    bad = site.plat.meta.put(Event.model_validate({**ev.model_dump(mode="json"), "id": new_id("ev"),
-                                                   "data": {"budget": "lots"}}))
+    bad = site.plat.meta.put(
+        Event.model_validate({**ev.model_dump(mode="json"), "id": new_id("ev"), "data": {"budget": "lots"}})
+    )
     assert bad.type == START_EVENT
     c = site.client("eng")
     assert c.get(f"/workspaces/{WS}/experiments/{bad.id}").status_code == 409
@@ -410,9 +463,17 @@ def test_an_experiment_whose_records_do_not_check_is_refused_by_name(fresh_scree
     assert rows[bad.id]["problem"] and rows[x["run"]]["problem"] is None
 
 
-@pytest.mark.parametrize("query,status", [({"rung": "bc", "target": 1.5}, 422), ({"rung": "bc", "target": 0}, 422),
-                                          ({"rung": "bc", "target": "nan"}, 422), ({"rung": "no such rung"}, 409),
-                                          ({}, 200), ({"rung": "bc"}, 200)])
+@pytest.mark.parametrize(
+    "query,status",
+    [
+        ({"rung": "bc", "target": 1.5}, 422),
+        ({"rung": "bc", "target": 0}, 422),
+        ({"rung": "bc", "target": "nan"}, 422),
+        ({"rung": "no such rung"}, 409),
+        ({}, 200),
+        ({"rung": "bc"}, 200),
+    ],
+)
 def test_advice_refuses_what_it_cannot_take(screens, query, status):
     x = ids(screens)
     c = screens.client("eng")
@@ -438,9 +499,13 @@ def test_a_fleet_run_or_rollout_id_that_is_not_one_is_not_found(screens):
     from rplat.schema import Round
 
     rnd = next(r for r in screens.plat.meta.find(Round) if r.workspace_id == WS)
-    for path in (f"/workspaces/{WS}/rollouts/ro_0000000000000000", f"/workspaces/{WS}/fleet/runs/tp_0000000000000000",
-                 f"/workspaces/{WS}/experiments/{x['report']}", f"/workspaces/{WS}/acceptance/{x['run']}",
-                 f"/workspaces/{WS}/sessions/not-a-session"):
+    for path in (
+        f"/workspaces/{WS}/rollouts/ro_0000000000000000",
+        f"/workspaces/{WS}/fleet/runs/tp_0000000000000000",
+        f"/workspaces/{WS}/experiments/{x['report']}",
+        f"/workspaces/{WS}/acceptance/{x['run']}",
+        f"/workspaces/{WS}/sessions/not-a-session",
+    ):
         assert c.get(path).status_code == 404, path
     # a plan that is a round's comparison plan, not a fleet run: said, never read as a fleet comparison
     from rplat.schema import Comparison
@@ -458,8 +523,13 @@ def test_a_reports_write_error_and_reasons_name_files_never_the_servers_folders(
     site = fresh_screens
     x = ids(site)
     where = f"{site.home}/acceptance/elsewhere/not-for-the-reader"
-    rid, _ = _report(site, x, written=False, write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
-                     reasons=[f"document {where} was not written"])
+    rid, _ = _report(
+        site,
+        x,
+        written=False,
+        write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
+        reasons=[f"document {where} was not written"],
+    )
     c = site.client("eng")
     got = c.get(f"/workspaces/{WS}/acceptance/{rid}")
     page = c.get(f"/web/workspaces/{WS}/acceptance/{rid}", headers=HTML).text
@@ -503,8 +573,9 @@ def test_an_export_grant_with_no_recorded_decision_is_not_listed_as_allowed(fres
     side_door_grant(idx, ep.id, "rlds", member_id="mem_0000000000000abc")
     assert "rlds" in Index(site.home / "index").episode(ep.id).allowed_exports  # the index lists it
     c = site.client("eng")
-    row = next(r for r in c.get(f"/workspaces/{WS}/sessions/{x['session']}").json()["episodes"]
-               if r["episode_id"] == ep.id)
+    row = next(
+        r for r in c.get(f"/workspaces/{WS}/sessions/{x['session']}").json()["episodes"] if r["episode_id"] == ep.id
+    )
     assert "rlds" not in row["allowed_exports"]
     assert any("no recorded decision allows its rlds export" in p for p in row["export_problems"])
     page = c.get(f"/web/workspaces/{WS}/sessions/{x['session']}", headers=HTML).text
@@ -552,8 +623,11 @@ def test_a_rollout_whose_records_do_not_check_is_listed_refused_never_done(fresh
     site = fresh_screens
     x = ids(site)
     sid = x["cell01"]
-    bad = site.plat.meta.put(Rollout(workspace_id=WS, checkpoint_id=ids(site)["checkpoint"], station_ids=(sid,),
-                                     stages=((sid,),), status="done"))
+    bad = site.plat.meta.put(
+        Rollout(
+            workspace_id=WS, checkpoint_id=ids(site)["checkpoint"], station_ids=(sid,), stages=((sid,),), status="done"
+        )
+    )
     with pytest.raises(ro.RolloutRefused, match="start record is missing"):
         ro.status(site.plat, bad.id, workspace_id=WS)
     c = site.client("eng")
@@ -564,7 +638,7 @@ def test_a_rollout_whose_records_do_not_check_is_listed_refused_never_done(fresh
     good = c.get(f"/workspaces/{WS}/rollouts/{x['rollout']}").json()["report"]  # one that checks: as its page says
     assert rows[x["rollout"]]["refused"] is None and rows[x["rollout"]]["status"] == good["status"]
     page = c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).text
-    row = re.search(rf'<tr><td>[^\n]*{bad.id}.*?</tr>', page, re.S).group(0)
+    row = re.search(rf"<tr><td>[^\n]*{bad.id}.*?</tr>", page, re.S).group(0)
     assert 'pill bad">refused' in row and "good" not in row and "done" not in row.split("refused", 1)[1]
 
 
@@ -584,7 +658,7 @@ def test_a_fleet_run_whose_comparison_does_not_read_is_listed_refused_never_ende
     rows = [r for r in c.get(f"/workspaces/{WS}/fleet").json()["runs"] if r["plan_id"] == x["plan"]]
     assert len(rows) == 2 and all(r["refused"] == detail for r in rows)
     page = c.get(f"/web/workspaces/{WS}/fleet", headers=HTML).text
-    runs = page[page.index("<h2>Fleet runs</h2>"):]
+    runs = page[page.index("<h2>Fleet runs</h2>") :]
     assert runs.count('pill bad">refused') == 2 and 'pill good">ended' not in runs
 
 
@@ -597,8 +671,15 @@ def test_a_regression_check_outside_its_stations_history_is_listed_refused_never
     site = fresh_screens
     m = site.plat.meta
     real = next(e for e in m.find(Event, type=CHECK_EVENT) if e.workspace_id == WS)
-    planted = m.put(Event.model_validate({**real.model_dump(mode="json"), "id": new_id("ev"),
-                                          "data": {**real.data, "regressed": False, "reasons": []}}))
+    planted = m.put(
+        Event.model_validate(
+            {
+                **real.model_dump(mode="json"),
+                "id": new_id("ev"),
+                "data": {**real.data, "regressed": False, "reasons": []},
+            }
+        )
+    )
     with pytest.raises(PromotionRefused):
         history(m, WS, real.station_id)
     c = site.client("eng")
@@ -608,7 +689,7 @@ def test_a_regression_check_outside_its_stations_history_is_listed_refused_never
     others = [r for r in rows.values() if r["station_id"] != real.station_id]
     assert all(r["refused"] is None for r in others)
     page = c.get(f"/web/workspaces/{WS}/acceptance", headers=HTML).text
-    row = re.search(rf'<tr><td>[^\n]*{planted.id}.*?</tr>', page, re.S).group(0)
+    row = re.search(rf"<tr><td>[^\n]*{planted.id}.*?</tr>", page, re.S).group(0)
     assert 'pill bad">refused' in row and "held" not in row
 
 
@@ -622,6 +703,7 @@ def test_a_record_that_breaks_its_read_another_way_is_listed_refused_and_the_lis
     def broken(kind):
         def read(*a, **k):
             raise kind("stations")
+
         return read
 
     monkeypatch.setattr(ro, "status", broken(KeyError))
@@ -643,16 +725,20 @@ def test_a_record_that_breaks_its_read_another_way_is_listed_refused_and_the_lis
 # ---------------------------------------------------------------- round 1: no page or answer says where the server keeps files
 
 
-
-
 def _new_screen(app, path: str) -> bool:
     """Whether ``path`` is served by a C10 route module."""
     from starlette.routing import Match
 
     from rplat.api import auth
 
-    scope = {"type": "http", "method": "GET", "path": path.split("?")[0], "root_path": "", "query_string": b"",
-             "headers": []}
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": path.split("?")[0],
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+    }
     for _, route, _ in auth.walk_routes(app.routes):
         if route.matches(scope)[0] == Match.FULL:
             return getattr(route.endpoint, "__module__", "").rsplit(".", 1)[-1] in C10_MODULES
@@ -698,13 +784,22 @@ def test_no_new_page_or_answer_says_where_the_server_keeps_its_files(deep_screen
     config = site.home / "operator" / "experiment.yaml"
     config.parent.mkdir()
     config.write_text("steps: 4\n")
-    result, _, _ = start_run(plat, member, judge, config_file={
-        "path": str(config), "sha256": hashlib.sha256(config.read_bytes()).hexdigest()})
+    result, _, _ = start_run(
+        plat,
+        member,
+        judge,
+        config_file={"path": str(config), "sha256": hashlib.sha256(config.read_bytes()).hexdigest()},
+    )
     config.write_text("steps: 8\n")
     x = ids(site)
     where = f"{site.home}/acceptance/elsewhere/not-for-the-reader"
-    _report(site, x, written=False, write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
-            reasons=[f"document {where} was not written"])
+    _report(
+        site,
+        x,
+        written=False,
+        write_error=f"PermissionError: [Errno 13] Permission denied: '{where}'",
+        reasons=[f"document {where} was not written"],
+    )
     settings = site.home / "improve.yaml"
     settings.write_text(settings.read_text() + "spend: [not, a, mapping]\n")
     c = site.client("eng")
@@ -752,8 +847,7 @@ def _hostile_names(site) -> None:
     """Names and notes people wrote, on every kind of record the new screens show: each with an invisible
     character and a run of its own capital letter far longer than any cap."""
     from rplat.agent.permissions import KeyStore
-    from rplat.schema import (DatasetRevision, Judge, Member, Recipe, Site, Station, Task, Template, Workspace,
-                              new_id)
+    from rplat.schema import DatasetRevision, Judge, Member, Recipe, Site, Station, Task, Template, Workspace, new_id
 
     m = site.plat.meta
 
@@ -776,14 +870,20 @@ def _hostile_names(site) -> None:
     put(first(Station, name="sim cell-03"), name="sim cell-0\u200b1")  # passes for sim cell-01
     put(first(Station, name="sim cell-04"), name="sim cell-04\u202e " + "L" * LONG)
     put(first(Site, name="north"), name="north\u2063" + "S" * LONG, timezone="UTC\u200b" + "Z" * LONG)
-    put(first(Task), name="\u200bball" + "T" * LONG, success_criteria="\ufeffin the tray " + "C" * LONG,
-        instruction="\u200d" + "I" * LONG)
+    put(
+        first(Task),
+        name="\u200bball" + "T" * LONG,
+        success_criteria="\ufeffin the tray " + "C" * LONG,
+        instruction="\u200d" + "I" * LONG,
+    )
     put(first(Template), name="\u200bcell" + "P" * LONG)
     put(first(Judge), name="\u200btruth" + "J" * LONG)
     put(first(Recipe), name="\u200brecipe" + "R" * LONG)
     put(first(DatasetRevision), name="\u200brev" + "D" * LONG)
-    put(next(x for x in sorted(m.find(Member), key=lambda r: r.id) if x.workspace_id == WS),
-        display_name="\u200bperson" + "M" * LONG)
+    put(
+        next(x for x in sorted(m.find(Member), key=lambda r: r.id) if x.workspace_id == WS),
+        display_name="\u200bperson" + "M" * LONG,
+    )
     put(m.get(Workspace, WS), name="\u200bworkspace" + "W" * LONG)
     KeyStore(site.home).issue(level="R1", station="sim6", workspace_id=WS, name="\u200bkey" + "K" * LONG)
 
@@ -807,10 +907,21 @@ def test_what_a_person_wrote_reaches_a_new_page_escaped_visibly_and_cut_short(fr
         run = re.search(r"([A-Z])\1{%d,}" % PAGE_LIMIT, text)
         assert run is None, (path, run.group(0)[:20] if run else None)
     every = "\n".join(pages.values())
-    for letter, cap in (("L", USER_LIMIT), ("S", USER_LIMIT), ("Z", USER_LIMIT), ("T", USER_LIMIT),
-                        ("P", USER_LIMIT), ("J", USER_LIMIT), ("R", USER_LIMIT), ("D", USER_LIMIT),
-                        ("M", USER_LIMIT), ("W", USER_LIMIT), ("K", USER_LIMIT), ("C", NOTE_LIMIT),
-                        ("I", NOTE_LIMIT)):
+    for letter, cap in (
+        ("L", USER_LIMIT),
+        ("S", USER_LIMIT),
+        ("Z", USER_LIMIT),
+        ("T", USER_LIMIT),
+        ("P", USER_LIMIT),
+        ("J", USER_LIMIT),
+        ("R", USER_LIMIT),
+        ("D", USER_LIMIT),
+        ("M", USER_LIMIT),
+        ("W", USER_LIMIT),
+        ("K", USER_LIMIT),
+        ("C", NOTE_LIMIT),
+        ("I", NOTE_LIMIT),
+    ):
         assert re.search(r"(?<!%s)%s{%d,%d}\.\.\. \(\d+ chars\)" % (letter, letter, cap - 30, cap), every), letter
     fleet = pages[f"/web/workspaces/{WS}/fleet"]
     assert "sim cell-0\\u200b1" in fleet and "sim cell-04\\u202e" in fleet  # shown escaped, never drawn
@@ -847,8 +958,15 @@ def _motion_elsewhere(site, x) -> str:
     data = M.artifact_bytes(doc)
     sha = M.sha256_hex(data)
     plat.blob.put(M.blob_key(OTHER, sha), data)
-    plat.meta.put(Event(id=M.submitted_id(OTHER, sha), workspace_id=OTHER, station_id=doc["station_id"],
-                        type=M.EV_SUBMITTED, data={"sha256": sha, "blob_key": M.blob_key(OTHER, sha)}))
+    plat.meta.put(
+        Event(
+            id=M.submitted_id(OTHER, sha),
+            workspace_id=OTHER,
+            station_id=doc["station_id"],
+            type=M.EV_SUBMITTED,
+            data={"sha256": sha, "blob_key": M.blob_key(OTHER, sha)},
+        )
+    )
     assert M.show(plat, sha, workspace_id=OTHER)["sha256"] == sha  # a real artifact, in its own workspace
     return sha
 
@@ -858,9 +976,13 @@ def test_another_workspaces_agent_motion_is_not_found_and_never_listed(fresh_scr
     x = ids(site)
     theirs = _motion_elsewhere(site, x)
     c = site.client("eng")
-    for p in (f"/workspaces/{WS}/agent/motion/{theirs}", f"/web/workspaces/{WS}/agent/motion/{theirs}",
-              f"/workspaces/{WS}/agent/motion/{'0' * 64}", f"/workspaces/{WS}/agent/motion/not-a-sha256",
-              f"/web/workspaces/{WS}/agent/motion/{x['motion'].upper()}"):
+    for p in (
+        f"/workspaces/{WS}/agent/motion/{theirs}",
+        f"/web/workspaces/{WS}/agent/motion/{theirs}",
+        f"/workspaces/{WS}/agent/motion/{'0' * 64}",
+        f"/workspaces/{WS}/agent/motion/not-a-sha256",
+        f"/web/workspaces/{WS}/agent/motion/{x['motion'].upper()}",
+    ):
         got = c.get(p, headers=HTML if p.startswith("/web") else {})
         assert got.status_code == 404, (p, got.status_code)
     for p in (f"/workspaces/{WS}/agent/motion", f"/web/workspaces/{WS}/agent/motion"):
@@ -897,8 +1019,7 @@ def test_an_agent_motion_whose_bytes_changed_is_refused_never_shown_approved(fre
     assert listed.count('pill bad">refused') == 1 and 'pill good">approved' not in listed
 
 
-def test_an_agent_motion_whose_read_breaks_another_way_is_listed_refused_and_the_list_still_reads(screens,
-                                                                                                   monkeypatch):
+def test_an_agent_motion_whose_read_breaks_another_way_is_listed_refused_and_the_list_still_reads(screens, monkeypatch):
     import rplat.agent.motion as M
 
     def broken(*a, **k):

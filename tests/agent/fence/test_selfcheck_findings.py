@@ -1,4 +1,5 @@
 """Findings of the builder self-check (Grok pass), each with the test that failed before its fix."""
+
 from __future__ import annotations
 
 import json
@@ -23,8 +24,7 @@ def test_a_re_run_off_the_sealed_held_out_set_does_not_confirm(platform, member,
             seeds = [seeds[0]] * len(seeds) if how == "repeat_one" else seeds[: len(seeds) // 2]
             return super().compare(baseline_id, candidate_id, seeds, **kw)
 
-    rep, _, _ = start_run(platform, member, judge, runner=Off(platform, rates={K: 4}, rerun={K: (5, 25)}),
-                          budget=6)
+    rep, _, _ = start_run(platform, member, judge, runner=Off(platform, rates={K: 4}, rerun={K: (5, 25)}), budget=6)
     for a in rep["arms"].values():
         assert not a["rerun"]["accepted"] and "not the sealed set, one pair each" in a["rerun"]["reason"]
     assert rep["winner"]["winner"] == "none"
@@ -39,16 +39,18 @@ class Unjudged(FastRunner):
 
     def score(self, checkpoint_id, seeds, **kw):
         out = super().score(checkpoint_id, seeds, **kw)
-        mine = checkpoint_id == self.baseline_id if self.base else \
-            self.trained.get(checkpoint_id, {}).get("config") == K
+        mine = (
+            checkpoint_id == self.baseline_id if self.base else self.trained.get(checkpoint_id, {}).get("config") == K
+        )
         if mine:
             out = {**out, "successes": 0, "unjudged_seeds": [int(s) for s in seeds]}
         return out
 
 
 def test_an_unjudged_selection_score_has_no_rate_and_no_seed_reaches_the_agent(platform, member, judge):
-    rep, _, model = start_run(platform, member, judge, runner=Unjudged(platform, rates={K: 4}, rerun={K: (5, 25)}),
-                              budget=6)
+    rep, _, model = start_run(
+        platform, member, judge, runner=Unjudged(platform, rates={K: 4}, rerun={K: (5, 25)}), budget=6
+    )
     seal = events(platform, START_EVENT, rep["run_id"])[0].data["seal"]
     secret = [str(s) for s in (*seal["selection_seeds"], *seal["held_out"]["seeds"], *seal["final"]["seeds"])]
     for p in model.prompts:
@@ -63,8 +65,9 @@ def test_an_unjudged_selection_score_has_no_rate_and_no_seed_reaches_the_agent(p
 
 
 def test_an_unjudged_baseline_lets_no_claim_through(platform, member, judge):
-    rep, runner, _ = start_run(platform, member, judge, runner=Unjudged(platform, base=True, rates={K: 4},
-                                                                       rerun={K: (5, 25)}), budget=6)
+    rep, runner, _ = start_run(
+        platform, member, judge, runner=Unjudged(platform, base=True, rates={K: 4}, rerun={K: (5, 25)}), budget=6
+    )
     assert rep["baseline"]["selection"]["rate"] is None
     for a in rep["arms"].values():
         assert not a["rerun"]["accepted"]
@@ -89,15 +92,26 @@ def test_a_run_whose_lock_file_is_replaced_or_removed_stops(platform, member, ju
 def test_a_resume_on_another_station_is_refused(platform, member, judge):
     rep, _, _ = start_run(platform, member, judge, budget=1)
     with pytest.raises(ExperimentRefused, match="sealed for station sim6"):
-        X.resume(platform, rep["run_id"], wiring=types.SimpleNamespace(station="sim7", role="follower"),
-                 allow_fakes=True, runner=FastRunner(platform), agent=X.FakeExperimenterModel())
+        X.resume(
+            platform,
+            rep["run_id"],
+            wiring=types.SimpleNamespace(station="sim7", role="follower"),
+            allow_fakes=True,
+            runner=FastRunner(platform),
+            agent=X.FakeExperimenterModel(),
+        )
 
 
 def test_the_code_that_scores_and_decides_is_fenced():
     from rplat.agent.fence import code_files
 
     files = code_files()
-    for f in ("rplat/adapters/judge/sim_truth.py", "rplat/station/loop.py", "rplat/improve/round.py",
-              "rplat/eval/compare.py", "rplat/safety/system0.py"):
+    for f in (
+        "rplat/adapters/judge/sim_truth.py",
+        "rplat/station/loop.py",
+        "rplat/improve/round.py",
+        "rplat/eval/compare.py",
+        "rplat/safety/system0.py",
+    ):
         assert f in files, f
     assert json.dumps(sorted(files))  # plain paths

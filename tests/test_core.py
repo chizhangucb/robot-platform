@@ -9,7 +9,8 @@ def test_store_roundtrip(tmp_path):
     assert p.meta.get(Station, s.id).name == "bench"
     p.meta.update(Station, s.id, status="operating")
     assert p.meta.find(Station, status="operating")[0].id == s.id
-    p.blob.put("a/b.bin", b"x"); assert p.blob.get("a/b.bin") == b"x"
+    p.blob.put("a/b.bin", b"x")
+    assert p.blob.get("a/b.bin") == b"x"
 
 
 def test_store_roundtrips_every_record(tmp_path):

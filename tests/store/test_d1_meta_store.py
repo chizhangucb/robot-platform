@@ -1,5 +1,6 @@
 """D1: the SQL meta store's first open is safe to race (CHI-1027), and the fence backfill runs once per database
 (CHI-999). Each test here failed on origin/main 2a11c1e."""
+
 import threading
 
 import pytest
@@ -71,8 +72,15 @@ def test_two_first_opens_of_a_new_database_both_succeed(opener):
         t.join(timeout=60)
     assert not errors, errors
     assert other, "the second open did not finish"
-    trial = Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                  station_id=new_id("sta"), episode_id=new_id("ep"), success=True)
+    trial = Trial(
+        workspace_id=WS,
+        plan_id=new_id("tp"),
+        index=0,
+        checkpoint_id=new_id("ck"),
+        station_id=new_id("sta"),
+        episode_id=new_id("ep"),
+        success=True,
+    )
     first.put(trial)
     assert other[0].get(Trial, trial.id) == trial
     assert other[0].spent_tokens().spend("tok_a", 2**62, 1)
@@ -97,8 +105,17 @@ def test_a_second_open_does_not_scan_the_events_again(tmp_path, monkeypatch):
     _no_scan(monkeypatch)
     again = SQLiteStore(path)
     with pytest.raises(Fenced):  # the fence still holds: its rows were written with the event
-        again.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                        station_id=new_id("sta"), episode_id=ep, success=True))
+        again.put(
+            Trial(
+                workspace_id=WS,
+                plan_id=new_id("tp"),
+                index=0,
+                checkpoint_id=new_id("ck"),
+                station_id=new_id("sta"),
+                episode_id=ep,
+                success=True,
+            )
+        )
 
 
 def test_a_store_from_before_the_mark_is_backfilled_once_then_never_scanned(tmp_path, monkeypatch):
@@ -119,8 +136,17 @@ def test_a_store_from_before_the_mark_is_backfilled_once_then_never_scanned(tmp_
     _no_scan(monkeypatch)
     again = SQLiteStore(path)
     with pytest.raises(Fenced):
-        again.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                        station_id=new_id("sta"), episode_id=ep, success=True))
+        again.put(
+            Trial(
+                workspace_id=WS,
+                plan_id=new_id("tp"),
+                index=0,
+                checkpoint_id=new_id("ck"),
+                station_id=new_id("sta"),
+                episode_id=ep,
+                success=True,
+            )
+        )
 
 
 def test_the_postgres_migrations_record_the_backfill(pg_schema, monkeypatch):
@@ -185,8 +211,14 @@ def test_a_deletion_stored_between_the_fence_migration_and_the_mark_stays_fenced
         old = PostgresStore(url, schema)
         ses, ep = new_id("ses"), new_id("ep")
         try:
-            old.put(Event(workspace_id=WS, type="raw_session_deleted", session_id=ses,
-                          data={"fenced": [ses, ep], "keys": ["sessions/deleted.mcap"]}))
+            old.put(
+                Event(
+                    workspace_id=WS,
+                    type="raw_session_deleted",
+                    session_id=ses,
+                    data={"fenced": [ses, ep], "keys": ["sessions/deleted.mcap"]},
+                )
+            )
             with old.engine.begin() as c:  # as the older rplat left it: no fence rows, no store_upgrades
                 c.execute(delete(_sql.Fence))
                 c.execute(text("DROP TABLE store_upgrades"))
@@ -200,8 +232,17 @@ def test_a_deletion_stored_between_the_fence_migration_and_the_mark_stays_fenced
     try:
         assert store._db._upgraded(_sql.FENCE_BACKFILL)
         with pytest.raises(Fenced):
-            store.put(Trial(workspace_id=WS, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                            station_id=new_id("sta"), episode_id=ep, success=True))
+            store.put(
+                Trial(
+                    workspace_id=WS,
+                    plan_id=new_id("tp"),
+                    index=0,
+                    checkpoint_id=new_id("ck"),
+                    station_id=new_id("sta"),
+                    episode_id=ep,
+                    success=True,
+                )
+            )
     finally:
         store.engine.dispose()
 
@@ -224,8 +265,10 @@ def test_no_event_lands_between_the_migrations_scan_and_its_mark(pg_schema):
                 w.execute(text(f'SET search_path TO "{schema}"'))
                 w.execute(text("SET lock_timeout = '300ms'"))
                 with pytest.raises(OperationalError, match="lock timeout"):
-                    w.execute(text("INSERT INTO records (kind, id, workspace_id, body) "
-                                   "VALUES ('event', :id, :ws, '{}')"), {"id": new_id("ev"), "ws": WS})
+                    w.execute(
+                        text("INSERT INTO records (kind, id, workspace_id, body) VALUES ('event', :id, :ws, '{}')"),
+                        {"id": new_id("ev"), "ws": WS},
+                    )
             c.commit()
     finally:
         admin.dispose()

@@ -1,4 +1,5 @@
 """Retention never touches a raw session that anything still references, and deletes through the blob store."""
+
 import pytest
 from dataset_helpers import World
 from export_helpers import allow, pattern_specs
@@ -56,8 +57,14 @@ def test_a_session_with_no_dependent_is_a_dry_run_candidate_and_nothing_is_delet
 def test_apply_deletes_through_the_blob_store_and_records_it(world):
     ses, _ = session_of(world, "a")
     keep, _ = session_of(world, "b")
-    world.platform.meta.put(DatasetRevision(workspace_id=keep.workspace_id, name="r", task_id=world.task,
-                                            episode_ids=(world.index.episodes(keep.id)[0].id,)))
+    world.platform.meta.put(
+        DatasetRevision(
+            workspace_id=keep.workspace_id,
+            name="r",
+            task_id=world.task,
+            episode_ids=(world.index.episodes(keep.id)[0].id,),
+        )
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert verdict(p, ses.id).reason == "deleted" and verdict(p, keep.id).reason == "has_dependents"
     assert world.ds.blob.deleted == [ses.raw_log_key] and not world.ds.blob.exists(ses.raw_log_key)
@@ -96,18 +103,23 @@ def test_a_key_outside_the_blob_store_is_not_deleted(world, tmp_path):
 
 
 def make_revision(world, ses, ids):
-    world.platform.meta.put(DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task,
-                                            episode_ids=tuple(ids)))
+    world.platform.meta.put(
+        DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task, episode_ids=tuple(ids))
+    )
 
 
 def make_derivation_from_session(world, ses, ids):
-    world.platform.meta.put(Derivation(workspace_id=ses.workspace_id, operation="recover_unsealed", source_ids=(ses.id,),
-                                       output_id=new_id("ses")))
+    world.platform.meta.put(
+        Derivation(
+            workspace_id=ses.workspace_id, operation="recover_unsealed", source_ids=(ses.id,), output_id=new_id("ses")
+        )
+    )
 
 
 def make_derivation_from_episode(world, ses, ids):
-    world.platform.meta.put(Derivation(workspace_id=ses.workspace_id, operation="trim_idle", source_ids=(ids[0],),
-                                       output_id=new_id("ep")))
+    world.platform.meta.put(
+        Derivation(workspace_id=ses.workspace_id, operation="trim_idle", source_ids=(ids[0],), output_id=new_id("ep"))
+    )
 
 
 def make_derived_episode(world, ses, ids):
@@ -115,24 +127,35 @@ def make_derived_episode(world, ses, ids):
 
 
 def make_held_out(world, ses, ids):
-    world.platform.meta.put(HeldOutSet(workspace_id=ses.workspace_id, name="h", task_id=world.task,
-                                       episode_ids=(ids[0],), locked_by=world.member))
+    world.platform.meta.put(
+        HeldOutSet(
+            workspace_id=ses.workspace_id, name="h", task_id=world.task, episode_ids=(ids[0],), locked_by=world.member
+        )
+    )
 
 
 def make_stats(world, ses, ids):
-    world.platform.meta.put(NormStats(workspace_id=ses.workspace_id, dataset_revision_id=new_id("ds"),
-                                      episode_ids=(ids[0],), digest="0" * 64))
+    world.platform.meta.put(
+        NormStats(
+            workspace_id=ses.workspace_id, dataset_revision_id=new_id("ds"), episode_ids=(ids[0],), digest="0" * 64
+        )
+    )
 
 
 def make_export_event(world, ses, ids):
-    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="dataset_exported",
-                                  data={"session_ids": [ses.id]}))
+    world.platform.meta.put(
+        Event(workspace_id=ses.workspace_id, type="dataset_exported", data={"session_ids": [ses.id]})
+    )
 
 
 KINDS = {
-    "revision": make_revision, "derivation": make_derivation_from_session,
-    "derivation from episode": make_derivation_from_episode, "derived_episode": make_derived_episode,
-    "held_out_set": make_held_out, "stats": make_stats, "export": make_export_event,
+    "revision": make_revision,
+    "derivation": make_derivation_from_session,
+    "derivation from episode": make_derivation_from_episode,
+    "derived_episode": make_derived_episode,
+    "held_out_set": make_held_out,
+    "stats": make_stats,
+    "export": make_export_event,
 }
 
 
@@ -150,14 +173,15 @@ def test_every_kind_of_dependent_protects_its_session(world, kind):
 
 def test_the_kinds_are_the_ones_named_in_the_module():
     assert set(retention.KINDS) == {"revision", "derivation", "held_out_set", "stats", "export"}
-    assert {k for k in KINDS if " " not in k} >= set(retention.KINDS) - {"stats", "export", "derivation"} | {"derived_episode"}
+    assert {k for k in KINDS if " " not in k} >= set(retention.KINDS) - {"stats", "export", "derivation"} | {
+        "derived_episode"
+    }
 
 
 def test_a_real_revision_derivation_stats_and_export_protect_their_sessions(world, tmp_path):
     ses, ids = session_of(world, "a")
     allow(world, ids, ("lerobot",))
-    done = world.revise([{"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}],
-                        sessions=[ses.id])
+    done = world.revise([{"step": "trim_idle"}, {"step": "curate"}, {"step": "stats"}], sessions=[ses.id])
     deps = retention.dependents(world.ds)[ses.id]
     assert {"revision", "derivation", "stats"} <= set(deps)
     export_revision(world.ds, done.revision, "lerobot", tmp_path / "x")
@@ -192,8 +216,9 @@ def test_a_dependent_made_between_the_plan_and_the_apply_still_protects(world, m
 def test_a_reference_that_cannot_be_resolved_keeps_every_session_of_the_workspace(world):
     ses, ids = session_of(world, "a")
     other, _ = session_of(world, "b")
-    world.platform.meta.put(DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task,
-                                            episode_ids=(new_id("ep"),)))  # names an episode no store holds
+    world.platform.meta.put(
+        DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task, episode_ids=(new_id("ep"),))
+    )  # names an episode no store holds
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     for sid in (ses.id, other.id):
         v = verdict(p, sid)
@@ -233,9 +258,13 @@ def test_a_features_hardware_proof_protects_the_bench_session(world):
     from rplat.schema.ops import FeatureStatus, Proof
 
     ses, _ = session_of(world, "bench")
-    world.platform.meta.put(FeatureStatus(workspace_id=ses.workspace_id, feature="C05",
-                                          hardware_proven=Proof(evidence="bench", by=world.member,
-                                                                session_id=ses.id)))
+    world.platform.meta.put(
+        FeatureStatus(
+            workspace_id=ses.workspace_id,
+            feature="C05",
+            hardware_proven=Proof(evidence="bench", by=world.member, session_id=ses.id),
+        )
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert verdict(p, ses.id).reason == "has_dependents" and "feature_status" in verdict(p, ses.id).dependents
     assert world.ds.blob.exists(ses.raw_log_key)
@@ -245,9 +274,17 @@ def test_a_trial_that_names_an_episode_protects_its_session(world):
     from rplat.schema.measuring import Trial
 
     ses, ids = session_of(world, "trial")
-    world.platform.meta.put(Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0,
-                                  checkpoint_id=new_id("ck"), station_id=new_id("sta"), episode_id=ids[0],
-                                  success=True))
+    world.platform.meta.put(
+        Trial(
+            workspace_id=ses.workspace_id,
+            plan_id=new_id("tp"),
+            index=0,
+            checkpoint_id=new_id("ck"),
+            station_id=new_id("sta"),
+            episode_id=ids[0],
+            success=True,
+        )
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert verdict(p, ses.id).reason == "has_dependents" and "trial" in verdict(p, ses.id).dependents
     assert world.ds.blob.exists(ses.raw_log_key)
@@ -255,8 +292,9 @@ def test_a_trial_that_names_an_episode_protects_its_session(world):
 
 def test_an_export_event_that_names_only_episodes_still_protects_the_session(world):
     ses, ids = session_of(world, "old")
-    world.platform.meta.put(Event(workspace_id=ses.workspace_id, type="dataset_exported",
-                                  data={"export_id": "x", "episode_ids": [ids[0]]}))
+    world.platform.meta.put(
+        Event(workspace_id=ses.workspace_id, type="dataset_exported", data={"export_id": "x", "episode_ids": [ids[0]]})
+    )
     assert verdict(retention.apply(world.ds, RULE, now_ns=NOW), ses.id).reason == "has_dependents"
     assert world.ds.blob.exists(ses.raw_log_key)
 
@@ -283,8 +321,11 @@ def test_a_blob_key_that_a_kept_session_also_uses_is_never_deleted(world, tmp_pa
     sa = world.ds.episode(ia[0]).session_id
     sb = world.ds.episode(ib[0]).session_id
     world.ds.blob.put("sessions/session.mcap", pb.read_bytes())
-    world.platform.meta.put(DatasetRevision(workspace_id=world.ds.session(sb).workspace_id, name="r",
-                                            task_id=world.task, episode_ids=(ib[0],)))
+    world.platform.meta.put(
+        DatasetRevision(
+            workspace_id=world.ds.session(sb).workspace_id, name="r", task_id=world.task, episode_ids=(ib[0],)
+        )
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert verdict(p, sb).reason == "has_dependents"
     assert verdict(p, sa).reason == "shared_key" and sb in verdict(p, sa).detail
@@ -305,10 +346,17 @@ def test_a_revision_that_lands_after_the_last_check_is_refused_not_stranded(worl
         calls.append(1)
         if len(calls) == 2:  # the apply-time check just returned "none"; a revise commits right now
             rid, did = new_id("ds"), new_id("drv")
-            drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],),
-                             output_id=rid)
-            rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="new", task_id=world.task,
-                                  episode_ids=(ids[0],), derivation_id=did)
+            drv = Derivation(
+                id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],), output_id=rid
+            )
+            rev = DatasetRevision(
+                id=rid,
+                workspace_id=ses.workspace_id,
+                name="new",
+                task_id=world.task,
+                episode_ids=(ids[0],),
+                derivation_id=did,
+            )
             try:
                 record_revision(world.ds, rev, drv)
             except RevisionRefused as e:
@@ -334,8 +382,9 @@ def test_a_revision_written_while_a_session_is_marked_deleting_is_refused(world)
         retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease)  # retention's own marker: it fences
     rid, did = new_id("ds"), new_id("drv")
     drv = Derivation(id=did, workspace_id=ses.workspace_id, operation="select", source_ids=(ids[0],), output_id=rid)
-    rev = DatasetRevision(id=rid, workspace_id=ses.workspace_id, name="n", task_id=world.task, episode_ids=(ids[0],),
-                          derivation_id=did)
+    rev = DatasetRevision(
+        id=rid, workspace_id=ses.workspace_id, name="n", task_id=world.task, episode_ids=(ids[0],), derivation_id=did
+    )
     with pytest.raises(RevisionRefused, match="retention is deleting"):
         record_revision(world.ds, rev, drv)
     assert world.platform.meta.try_get(DatasetRevision, rid) is None
@@ -346,7 +395,9 @@ def test_a_cancelled_delete_leaves_the_session_writable_again(world, monkeypatch
 
     ses, ids = session_of(world, "a")
     real = retention.plan
-    monkeypatch.setattr(retention, "plan", lambda *a, **k: (lambda p: (make_revision(world, ses, ids), p)[1])(real(*a, **k)))
+    monkeypatch.setattr(
+        retention, "plan", lambda *a, **k: (lambda p: (make_revision(world, ses, ids), p)[1])(real(*a, **k))
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)  # a dependent lands after the plan: the apply cancels its marker
     assert verdict(p, ses.id).reason == "has_dependents"
     assert deleting_sessions(world.ds, [ses.id]) == []
@@ -361,8 +412,9 @@ def test_stale_partial_export_directories_are_reported(world, tmp_path):
     out = tmp_path / "exports"
     out.mkdir()
     (out / f".lr.partial-{dead.pid}-5").mkdir()
-    world.platform.meta.put(Event(workspace_id=new_id("ws"), type="dataset_exported",
-                                  data={"path": str(out / "lr"), "session_ids": []}))
+    world.platform.meta.put(
+        Event(workspace_id=new_id("ws"), type="dataset_exported", data={"path": str(out / "lr"), "session_ids": []})
+    )
     session_of(world, "a")
     p = retention.plan(world.ds, RULE, now_ns=NOW)
     assert any(".lr.partial-" in x for x in p.partials)

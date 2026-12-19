@@ -1,5 +1,6 @@
 """CHI-1001: unreferenced checkpoint artifacts are cleaned up, never one still referenced, and a blob put that fails
 leaves nothing behind."""
+
 import errno
 import hashlib
 import json
@@ -150,8 +151,12 @@ def test_any_record_that_names_a_key_keeps_it_even_in_free_text(trained):
 
 def test_a_key_not_named_like_an_artifact_stays(trained):
     p = trained.platform
-    odd = [f"{ARTIFACT_PREFIX}/{WS}/notes.txt", f"{ARTIFACT_PREFIX}/{WS}/{'0' * 64}.bcmlp.bak",
-           f"{ARTIFACT_PREFIX}/{WS}/{'A' * 64}.bcmlp", f"{ARTIFACT_PREFIX}/{WS}/x/{'0' * 64}.bcmlp"]
+    odd = [
+        f"{ARTIFACT_PREFIX}/{WS}/notes.txt",
+        f"{ARTIFACT_PREFIX}/{WS}/{'0' * 64}.bcmlp.bak",
+        f"{ARTIFACT_PREFIX}/{WS}/{'A' * 64}.bcmlp",
+        f"{ARTIFACT_PREFIX}/{WS}/x/{'0' * 64}.bcmlp",
+    ]
     for k in odd:
         p.blob.put(k, b"hand written")
         t = os.stat(p.blob.path(k)).st_mtime - OLD
@@ -252,8 +257,7 @@ WRITER = textwrap.dedent("""
 """)
 
 
-def test_a_record_another_process_commits_after_the_read_lands_only_after_the_deletes(trained, tmp_path,
-                                                                                        monkeypatch):
+def test_a_record_another_process_commits_after_the_read_lands_only_after_the_deletes(trained, tmp_path, monkeypatch):
     """Codex B1: a separate process (its own SQLite connection, no artifact lock) writes a record naming an orphan
     right after the cleanup read every record. The read and the deletes are one exclusive transaction on the meta
     store, so the record cannot be committed before the cleanup's last delete: the writer waits, then lands."""
@@ -265,8 +269,9 @@ def test_a_record_another_process_commits_after_the_read_lands_only_after_the_de
 
     def refs_then_write(*a, **k):
         out = real_refs(*a, **k)
-        seen["writer"] = subprocess.Popen([sys.executable, "-c", WRITER, _db(p), WS, orphan, str(ready),
-                                           str(committed)])
+        seen["writer"] = subprocess.Popen(
+            [sys.executable, "-c", WRITER, _db(p), WS, orphan, str(ready), str(committed)]
+        )
         end = time.time() + 30
         while not ready.exists() and time.time() < end:
             _pause()
@@ -403,9 +408,13 @@ def test_a_reference_by_any_spelling_keeps_the_artifact(trained, spell):
     p = trained.platform
     orphan = _orphan(p)
     digest = orphan.rsplit("/", 1)[1].removesuffix(".bcmlp")
-    text = {"upper": orphan.upper(), "upper_digest": orphan.replace(digest, digest.upper()),
-            "mixed_prefix": orphan.replace("checkpoints/", "Checkpoints/"),
-            "double_slash": orphan.replace("/", "//"), "digest_only": f"artifact sha256 {digest.upper()}"}[spell]
+    text = {
+        "upper": orphan.upper(),
+        "upper_digest": orphan.replace(digest, digest.upper()),
+        "mixed_prefix": orphan.replace("checkpoints/", "Checkpoints/"),
+        "double_slash": orphan.replace("/", "//"),
+        "digest_only": f"artifact sha256 {digest.upper()}",
+    }[spell]
     p.event("note", workspace_id=WS, message=f"see {text}")
     rep = collect_artifacts(p, apply=True)
     assert rep.deleted == [] and p.blob.exists(orphan)
@@ -416,8 +425,10 @@ def test_a_record_of_a_kind_this_build_does_not_know_refuses(trained):
     p = trained.platform
     orphan = _orphan(p)
     with sqlite3.connect(_db(p)) as db:
-        db.execute("INSERT INTO records (kind, id, workspace_id, body, version) VALUES (?, ?, ?, ?, 1)",
-                   ("future_kind", "fk_1", WS, json.dumps({"id": "fk_1", "artifact": orphan})))
+        db.execute(
+            "INSERT INTO records (kind, id, workspace_id, body, version) VALUES (?, ?, ?, ?, 1)",
+            ("future_kind", "fk_1", WS, json.dumps({"id": "fk_1", "artifact": orphan})),
+        )
     rep = collect_artifacts(p, apply=True)
     assert rep.refused and "future_kind fk_1 is of a kind this build does not know" in rep.refused
     assert rep.deleted == [] and p.blob.exists(orphan)
@@ -605,8 +616,9 @@ PUTTER = textwrap.dedent("""
 
 
 @pytest.mark.parametrize("spelling", ["same", "upper_top"])
-def test_a_put_of_an_artifact_never_lands_between_the_cleanups_look_and_its_delete(trained, tmp_path, monkeypatch,
-                                                                                   spelling):
+def test_a_put_of_an_artifact_never_lands_between_the_cleanups_look_and_its_delete(
+    trained, tmp_path, monkeypatch, spelling
+):
     """Round 2 (Codex): another process (a sync push or pull) rewrites an old unreferenced artifact while the cleanup
     runs. Its put lands before the cleanup looks (a fresh file, kept by age) or after its last delete, never between
     the two: the bytes are there afterwards, so a record it commits next names a file that exists."""
@@ -614,7 +626,7 @@ def test_a_put_of_an_artifact_never_lands_between_the_cleanups_look_and_its_dele
     orphan = _orphan(p)
     path = Path(p.blob.path(orphan))
     root = path.parents[len(Path(orphan).parts) - 1]
-    put_key = orphan if spelling == "same" else "CHECKPOINTS" + orphan[len("checkpoints"):]
+    put_key = orphan if spelling == "same" else "CHECKPOINTS" + orphan[len("checkpoints") :]
     if spelling != "same" and not (root / "CHECKPOINTS").is_dir():
         pytest.skip("a case-sensitive disk: another spelling is another directory")
     ready = tmp_path / "ready"

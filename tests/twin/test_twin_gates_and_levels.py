@@ -1,4 +1,5 @@
 """B08: gates in order, fidelity computed from evidence, verdicts scoped to the level."""
+
 import numpy as np
 import pytest
 from b08_helpers import good_geom, run_all, upgrade
@@ -6,7 +7,6 @@ from b08_helpers import good_geom, run_all, upgrade
 from rplat.twin import fidelity as fid
 from rplat.twin import gates
 from rplat.twin.gates import GateOrderError, TwinState
-
 
 
 def test_gates_cannot_be_skipped_out_of_order(sim6_scene):
@@ -50,7 +50,9 @@ def test_gate_evidence_is_checked(sim6_scene):
         gates.geometry_gate(sim6_scene, {}, 0.001)
     assert not gates.contact_gate(sim6_scene, [1] * 3, [1] * 3, 0.05).passed  # too few samples
     img = np.zeros((4, 4, 3), np.uint8)
-    assert not gates.image_gate(sim6_scene, {"overhead": (img, img)}, 0.1, ["overhead", "wrist"]).passed  # wrist missing
+    assert not gates.image_gate(
+        sim6_scene, {"overhead": (img, img)}, 0.1, ["overhead", "wrist"]
+    ).passed  # wrist missing
     assert not gates.image_gate(sim6_scene, {"overhead": (img, img + 200)}, 0.1, ["overhead"]).passed
 
 
@@ -86,7 +88,9 @@ def test_l3_needs_identified_physics_visuals_and_the_image_gate(sim6_scene):
 
 def test_a_verdict_above_the_twins_level_is_refused(sim6_scene):
     st = TwinState()
-    v = fid.issue_verdict(sim6_scene, st, "scripted_baseline_smoke", task="ball_into_tray", successes=5, n=10, hard=True)
+    v = fid.issue_verdict(
+        sim6_scene, st, "scripted_baseline_smoke", task="ball_into_tray", successes=5, n=10, hard=True
+    )
     assert v.twin_level == "L1" and "L1" in v.scope and "not valid for promotion" in v.scope
     with pytest.raises(fid.VerdictRefused, match="needs a twin at L2"):
         fid.issue_verdict(sim6_scene, st, "contact_outcome", task="ball_into_tray", successes=5, n=10)

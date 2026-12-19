@@ -1,4 +1,5 @@
 """C09 factory metrics: cycle time, throughput and interventions per hour, idle gaps kept, missing times named."""
+
 from __future__ import annotations
 
 import json
@@ -63,14 +64,17 @@ def test_takt_counts_slower_cycles():
     assert m.over_takt == 1
 
 
-@pytest.mark.parametrize("bad,why", [
-    ([Cycle("ep_0000000000000000", "s", 10 * S, 5 * S, "finished", "success")], "ends before it starts"),
-    ([cyc(0, 0, 1, interventions=-1)], "interventions"),
-    ([cyc(0, 0, 1, interventions=True)], "interventions"),
-    ([cyc(0, 0, 1, outcome="win")], "outcome"),
-    ([cyc(0, 0, 1), cyc(0, 5, 1)], "listed twice"),
-    ([], "no episodes"),
-])
+@pytest.mark.parametrize(
+    "bad,why",
+    [
+        ([Cycle("ep_0000000000000000", "s", 10 * S, 5 * S, "finished", "success")], "ends before it starts"),
+        ([cyc(0, 0, 1, interventions=-1)], "interventions"),
+        ([cyc(0, 0, 1, interventions=True)], "interventions"),
+        ([cyc(0, 0, 1, outcome="win")], "outcome"),
+        ([cyc(0, 0, 1), cyc(0, 5, 1)], "listed twice"),
+        ([], "no episodes"),
+    ],
+)
 def test_bad_input_is_refused_by_name(bad, why):
     with pytest.raises(FactoryRefused, match=why):
         metrics(bad)
@@ -94,8 +98,7 @@ def plat(tmp_path, monkeypatch):
 
 
 def test_from_the_index_with_takeovers_and_decided_outcomes(plat):
-    sid, eps = write_session(plat, ["success", "failure", "success"], takeovers={0: 2, 2: 1}, frames=4,
-                             gap_ns=10 * S)
+    sid, eps = write_session(plat, ["success", "failure", "success"], takeovers={0: 2, 2: 1}, frames=4, gap_ns=10 * S)
     idx = Index(plat.home / "index")
     idx.set_outcome(eps[0], "success")
     idx.set_outcome(eps[1], "failure")
@@ -143,14 +146,30 @@ def test_a_takeover_on_a_shared_boundary_counts_once():
             return N(id=sid, workspace_id="ws_000000000000000a")
 
         def episodes(self, sid):
-            return [N(id="ep_0000000000000001", index=0, start_time_ns=0, end_time_ns=100, end_reason="finished",
-                      outcome="success"),
-                    N(id="ep_0000000000000002", index=1, start_time_ns=100, end_time_ns=200, end_reason="finished",
-                      outcome="success")]
+            return [
+                N(
+                    id="ep_0000000000000001",
+                    index=0,
+                    start_time_ns=0,
+                    end_time_ns=100,
+                    end_reason="finished",
+                    outcome="success",
+                ),
+                N(
+                    id="ep_0000000000000002",
+                    index=1,
+                    start_time_ns=100,
+                    end_time_ns=200,
+                    end_reason="finished",
+                    outcome="success",
+                ),
+            ]
 
         def events(self, sid, type=None):
-            return [N(episode_id=None, log_time_ns=100, data={"to": "correcting"}),
-                    N(episode_id="ep_0000000000000009", log_time_ns=150, data={"to": "correcting"})]
+            return [
+                N(episode_id=None, log_time_ns=100, data={"to": "correcting"}),
+                N(episode_id="ep_0000000000000009", log_time_ns=150, data={"to": "correcting"}),
+            ]
 
     cycles = cycles_from_index(Idx(), ["ses_0000000000000001"])
     assert sum(c.interventions for c in cycles) == 1

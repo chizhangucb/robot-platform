@@ -1,4 +1,5 @@
 """The grid: every point in product order, or ``budget`` points spread evenly; deterministic; claims its best."""
+
 from __future__ import annotations
 
 import json
@@ -30,8 +31,10 @@ def test_the_grid_arm_runs_its_plan_then_claims_its_best_or_stops():
     arm = GridArm(S, 2)
     first = json.loads(arm.turn(status([], 2)))
     assert first == {"tool": "run_round_v1", "args": {"config": plan(S, 2)[0], "hypothesis": "grid point 1 of 2"}}
-    done = [{"index": 0, "config": plan(S, 2)[0], "status": "done", "selection": {"rate": 0.75}},
-            {"index": 1, "config": plan(S, 2)[1], "status": "done", "selection": {"rate": 0.75}}]
+    done = [
+        {"index": 0, "config": plan(S, 2)[0], "status": "done", "selection": {"rate": 0.75}},
+        {"index": 1, "config": plan(S, 2)[1], "status": "done", "selection": {"rate": 0.75}},
+    ]
     assert json.loads(arm.turn(status(done[:1], 1)))["args"]["config"] == plan(S, 2)[1]
     claim = json.loads(arm.turn(status(done, 0)))
     assert claim["tool"] == "claim_gain_v1" and claim["args"]["round"] == 0  # ties: the earliest

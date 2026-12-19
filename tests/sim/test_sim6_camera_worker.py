@@ -4,6 +4,7 @@ What it must keep: a frame shows the scene state taken at its capture time, byte
 would have drawn from that state; a read never waits for the worker; a worker that hangs or dies fails the next read
 by name; the worker never outlives its sensors, its parent, or a stop.
 """
+
 import io
 import os
 import signal
@@ -305,8 +306,11 @@ def test_the_worker_ends_itself_once_its_parent_is_gone_even_with_its_pipe_open(
     p_in, c_out = os.pipe()
     gone = subprocess.Popen(["true"])
     gone.wait()
-    proc = subprocess.Popen([sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out),
-                             str(gone.pid)], pass_fds=(c_in, c_out), start_new_session=True)
+    proc = subprocess.Popen(
+        [sys.executable, "-P", "-m", "rplat.adapters.sensors._sim_worker", str(c_in), str(c_out), str(gone.pid)],
+        pass_fds=(c_in, c_out),
+        start_new_session=True,
+    )
     try:
         proc.wait(_sim_worker.PARENT_CHECK_S * 4 + 5.0)  # started, saw its parent is not the one named, ended
         assert proc.returncode == 0
@@ -318,6 +322,7 @@ def test_the_worker_ends_itself_once_its_parent_is_gone_even_with_its_pipe_open(
 
 
 # ---------------------------------------------------------------- round 1: no worker outlives its owner, ever
+
 
 class _Spawned(subprocess.Popen):
     """Every camera worker process started while it is in place (``subprocess.Popen`` is replaced by it)."""
@@ -479,8 +484,7 @@ def test_a_stopped_worker_ends_when_its_parent_dies():
         print(s._worker._proc.pid, flush=True)
         time.sleep(60)
     """)
-    parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
-                              start_new_session=True)
+    parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True, start_new_session=True)
     pid = None
     try:
         pid = int(parent.stdout.readline())

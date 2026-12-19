@@ -53,6 +53,7 @@ def make(robot, clock):
         kw.setdefault("clock_ns", clock)
         built.append(System0(kw.pop("robot", robot), limits or limits_for(robot), **kw))
         return built[-1]
+
     yield build
     for s0 in built:
         s0.stop()  # no watchdog thread outlives its test

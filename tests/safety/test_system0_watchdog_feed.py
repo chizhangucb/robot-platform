@@ -1,6 +1,7 @@
 """PR 26 review round 3 (Codex), System 0 side: one expiry rule for the watchdog thread, the write gate and every
 feed; an expired watchdog latches and is never revived by a feed; the deadline (API v2) at its boundaries; legacy
 callers unchanged. In memory only."""
+
 import importlib.util
 import json
 import subprocess
@@ -117,8 +118,7 @@ def test_deadline_boundary_and_feed(offset):
 @pytest.mark.parametrize("callback", ["force", "fk"])
 @pytest.mark.parametrize("effect", ["deadline", "stop", "watchdog"])
 def test_slow_checks_cannot_bypass_deadline_stop_or_watchdog(callback, effect):
-    clock, robot, s0 = rig(**({"max_force": 10.0} if callback == "force" else
-                              {"workspace": ((-1, -1, -1), (1, 1, 1))}))
+    clock, robot, s0 = rig(**({"max_force": 10.0} if callback == "force" else {"workspace": ((-1, -1, -1), (1, 1, 1))}))
     s0.start()
     clock.ns += 100_000_000
     deadline = clock.ns + 10_000_000
@@ -220,8 +220,9 @@ def test_the_write_gate_and_the_thread_share_one_expiry_rule():
 
 def _baseline_class():
     try:
-        source = subprocess.run(["git", "show", f"{BASE}:src/rplat/safety/system0.py"], cwd=ROOT, check=True,
-                                capture_output=True, text=True).stdout
+        source = subprocess.run(
+            ["git", "show", f"{BASE}:src/rplat/safety/system0.py"], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout
     except (subprocess.CalledProcessError, FileNotFoundError):
         pytest.skip(f"git history with {BASE} is not available")
     module = types.ModuleType("review_baseline_system0")
@@ -244,15 +245,16 @@ def test_omitting_the_deadline_gives_the_version_1_output(target):
             st = s0.command(target)
             steps.append((st.commanded.tolist(), st.applied.tolist(), st.clamped, st.t_ns))
         s0.stop()
-        outputs.append((steps, [r.tolist() for r in robot.sent],
-                        {k: v for k, v in s0.counts.items() if k != "stale"}))
+        outputs.append((steps, [r.tolist() for r in robot.sent], {k: v for k, v in s0.counts.items() if k != "stale"}))
     assert outputs[0] == outputs[1]
 
 
 def test_only_a_system0_v2_entry_was_added_to_the_freeze():
     current = json.loads((ROOT / "tests/rules/frozen_contracts.json").read_text())
-    assert current["system0"]["1"] == {"sha256": "c616328100f7f843f6a9483f15ef980c1188b3868ec4d4b9ed61a283d11566b1",
-                                       "adr": "docs/adr/0010-contract-freeze.md"}
+    assert current["system0"]["1"] == {
+        "sha256": "c616328100f7f843f6a9483f15ef980c1188b3868ec4d4b9ed61a283d11566b1",
+        "adr": "docs/adr/0010-contract-freeze.md",
+    }
     assert current["system0"]["2"]["adr"] == "docs/adr/0014-system0-row-deadline.md"
     spec = importlib.util.spec_from_file_location("review_freeze", ROOT / "tests/rules/test_contract_freeze.py")
     module = importlib.util.module_from_spec(spec)

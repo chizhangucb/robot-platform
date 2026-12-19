@@ -2,6 +2,7 @@
 
 Run ``uv run pytest tests/data/test_raw_perf.py -s`` to print the numbers.
 """
+
 import io
 import time
 
@@ -50,8 +51,16 @@ def record(path, jpegs, seconds=SECONDS, *, encode=False):
             w.joint_states("follower", t, pos, pos)
             w.action_commanded("follower", t, pos)
             w.action_applied("follower", t + 1000, pos)
-            w.control_step("follower", t, step, control_source="policy", takeover_phase="autonomous",
-                           policy_call_id=ep.replace("ep_", "pc_"), chunk_offset=step % 10, applied_time_ns=t + 1000)
+            w.control_step(
+                "follower",
+                t,
+                step,
+                control_source="policy",
+                takeover_phase="autonomous",
+                policy_call_id=ep.replace("ep_", "pc_"),
+                chunk_offset=step % 10,
+                applied_time_ns=t + 1000,
+            )
             step += 1
             n_joint += 1
         if k % 10 == 0:  # 30 Hz
@@ -73,8 +82,10 @@ def test_the_writer_keeps_up_with_three_cameras_and_joints_at_100_hz(tmp_path):
     elapsed, n_img, n_joint = record(tmp_path / "s.mcap", jpegs)
     size = (tmp_path / "s.mcap").stat().st_size
     factor = SECONDS / elapsed
-    print(f"\nwriter: {SECONDS} s of data ({n_img} frames of {avg_kb:.0f} KB, {n_joint} joint steps) written in "
-          f"{elapsed:.2f} s = {factor:.1f}x real time, {size / elapsed / 1e6:.0f} MB/s, file {size / 1e6:.1f} MB")
+    print(
+        f"\nwriter: {SECONDS} s of data ({n_img} frames of {avg_kb:.0f} KB, {n_joint} joint steps) written in "
+        f"{elapsed:.2f} s = {factor:.1f}x real time, {size / elapsed / 1e6:.0f} MB/s, file {size / 1e6:.1f} MB"
+    )
     assert elapsed < SECONDS, "the writer fell below real time"
     assert factor > 2, "less than 2x headroom: the control loop shares this core"
     r = SessionReader(tmp_path / "s.mcap")

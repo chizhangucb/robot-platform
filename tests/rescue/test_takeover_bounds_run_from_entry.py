@@ -1,6 +1,7 @@
 """Every takeover state's bound runs from entering it, and nothing resets it: sync and its cue are one bound from the
 takeover start, so a match, a cue or a drift back to sync never extends it, and a match, a release or a policy row
 that comes past a bound is not taken. Past a bound: System 0 held, the timeout named, no release, no follower move."""
+
 import numpy as np
 import pytest
 from takeover_kit import ScriptedOperator, events, rig, ticks
@@ -11,8 +12,10 @@ from rplat.rescue.takeover import TakeoverTimeout
 def moved_after(rows, t_ns):
     """The largest follower move between two ticks next to each other from ``t_ns`` on."""
     after = [x for x in rows if x["t"] >= t_ns and x["applied"]]
-    return max((float(np.abs(np.asarray(b["applied"]) - np.asarray(a["applied"])).max())
-                for a, b in zip(after, after[1:])), default=0.0)
+    return max(
+        (float(np.abs(np.asarray(b["applied"]) - np.asarray(a["applied"])).max()) for a, b in zip(after, after[1:])),
+        default=0.0,
+    )
 
 
 def held_and_named(r, state, limit_s):
@@ -30,8 +33,14 @@ def held_and_named(r, state, limit_s):
 
 def test_a_match_that_comes_past_the_sync_bound_is_not_taken(tmp_path):
     """Codex probe 1: sync_s 0.39, the hand matches at 0.4 s."""
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=5.0,
-            settings={"sync_s": 0.39})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=5.0,
+        settings={"sync_s": 0.39},
+    )
     real = r.device.read
 
     def read():
@@ -83,8 +92,14 @@ def test_a_leader_that_matches_then_drifts_cannot_extend_sync_and_the_cue(tmp_pa
 def test_a_drift_back_to_sync_keeps_the_sync_clock(tmp_path):
     """Matched at once, drifts out in the cue at 4.9 s, matches again at once: that match is past sync_s from the
     takeover start, so it is not taken."""
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=9.0,
-            settings={"sync_s": 2.0, "release_s": 3.0})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=9.0,
+        settings={"sync_s": 2.0, "release_s": 3.0},
+    )
     real = r.device.read
 
     def read():
@@ -104,8 +119,13 @@ def test_a_policy_row_that_comes_past_the_wait_bound_is_not_taken(tmp_path):
     """The first call after the handback's reset answers 0.09 s later: its row is first there 0.12 s after entering
     wait_policy (sim time, 50 Hz), the first tick past a 0.11 s bound. It is not blended into."""
     slow = {"on": False}
-    r = rig(tmp_path, operator=ScriptedOperator(0.5, 0.5), episode_s=8.0, settings={"policy_s": 0.11},
-            sim_latency_s=lambda i: 0.09 if slow["on"] else 0.0)
+    r = rig(
+        tmp_path,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=8.0,
+        settings={"policy_s": 0.11},
+        sim_latency_s=lambda i: 0.09 if slow["on"] else 0.0,
+    )
     real = r.machine._go
 
     def go(to, t, why, **kw):
@@ -136,8 +156,14 @@ def now_ns(r):
 def test_a_match_read_that_returns_past_the_sync_bound_is_not_taken(tmp_path):
     """Codex probe: sync_s 0.39; the read that starts at 0.38 s returns at 0.42 s with a match. The bound is checked
     again on a fresh clock after the read, so the match is not taken: held, named, no cue, no release."""
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=5.0,
-            settings={"sync_s": 0.39})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=5.0,
+        settings={"sync_s": 0.39},
+    )
     real = r.device.read
     late = []
 
@@ -162,8 +188,14 @@ def test_a_match_read_that_returns_past_the_sync_bound_is_not_taken(tmp_path):
 def test_a_cue_read_that_returns_past_the_cue_bound_never_releases(tmp_path):
     """sync_s 0.39, release_s 0.2: the hand matches at 0.36 s, so the release tick is at 0.56 s, inside the 0.59 s
     bound. That tick's read returns at 0.60 s: past the bound, so the leader is not released and nothing blends."""
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 0.5), episode_s=5.0,
-            settings={"sync_s": 0.39, "release_s": 0.2})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=5.0,
+        settings={"sync_s": 0.39, "release_s": 0.2},
+    )
     real = r.device.read
     late = []
 
@@ -194,8 +226,12 @@ def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
     first = rig(tmp_path / "a", operator=ScriptedOperator(0.5, 0.5), episode_s=12.0)
     first.run()
     waited = next(x for x in first.machine.log if x["to"] == "cued")["waited_s"]
-    r = rig(tmp_path / "b", operator=ScriptedOperator(0.5, 0.5), episode_s=12.0,
-            settings={"sync_s": round(waited + 0.03, 6)})
+    r = rig(
+        tmp_path / "b",
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=12.0,
+        settings={"sync_s": round(waited + 0.03, 6)},
+    )
     real = getattr(r.device, TORQUE)
     late = []
 
@@ -216,8 +252,14 @@ def test_a_torque_off_that_returns_past_the_cue_bound_never_blends(tmp_path):
 def test_a_correcting_read_that_returns_past_the_bound_is_not_driven(tmp_path):
     """correct_s 0.3: the read that starts just inside the bound returns past it. Its values never drive the
     follower: the timeout is on that read's own tick."""
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 5.0), episode_s=8.0,
-            settings={"correct_s": 0.3})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 5.0),
+        episode_s=8.0,
+        settings={"correct_s": 0.3},
+    )
     real = r.device.read
     late = []
 

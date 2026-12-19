@@ -3,6 +3,7 @@ uncertainty that is never 0, a restart floor no flag switches off, and a precisi
 
 Each test names the probe it comes from (Codex round 3: check_replay, check_scene, check_zero; live lane 3:
 l3_probes, l3_cli_restarts)."""
+
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -54,8 +55,13 @@ def _twin_dir(tmp_path, r, base):
 
 
 def _evidence(r, scene):
-    return {"scene_digest": scene.digest(), "run_id": r.run_id, "predicted": list(r.heldout_predicted),
-            "observed": list(r.heldout_observed), "tolerance": r.tolerance}
+    return {
+        "scene_digest": scene.digest(),
+        "run_id": r.run_id,
+        "predicted": list(r.heldout_predicted),
+        "observed": list(r.heldout_observed),
+        "tolerance": r.tolerance,
+    }
 
 
 # ---------------------------------------------------------------------------------- 1. P1 relabelled evidence
@@ -126,8 +132,10 @@ def test_evidence_with_one_of_the_two_keys_is_refused_with_the_right_words(tmp_p
 def test_hand_written_evidence_is_judged_as_given_and_says_so(tmp_path, calibrated):
     r, base, fitted = calibrated
     t = _twin_dir(tmp_path, r, base)
-    assert _check_sysid_evidence(t, fitted, {"predicted": [0.1] * 6, "observed": [0.1] * 6, "tolerance": 0.01}) \
-        .source == HAND_WRITTEN
+    assert (
+        _check_sysid_evidence(t, fitted, {"predicted": [0.1] * 6, "observed": [0.1] * 6, "tolerance": 0.01}).source
+        == HAND_WRITTEN
+    )
 
 
 def test_check_calibrated_recomputes_everything_from_the_scenes(calibrated):
@@ -169,7 +177,8 @@ def test_the_trials_use_the_scenes_gravity():
     b = live.simulate({**vals, "physics.gravity_mps2": (0.0, 0.0, 0.0)}, t)
     assert a != b and b > 4 * a  # with no gravity there is no rolling friction to stop the ball
     assert live.effective_config({**vals, "physics.gravity_mps2": (0.0, 0.0, 0.0)})["physics"][
-        "physics.gravity_mps2"] == [0.0, 0.0, 0.0]
+        "physics.gravity_mps2"
+    ] == [0.0, 0.0, 0.0]
 
 
 def test_the_trials_use_the_scenes_time_step_or_refuse_it(sim6_scene):
@@ -182,14 +191,22 @@ def test_the_trials_use_the_scenes_time_step_or_refuse_it(sim6_scene):
         live.simulate({k: v for k, v in vals.items() if k != "physics.timestep_s"}, t)
     for dt in (0.0005, 0.00025):
         assert live.effective_config({**vals, "physics.timestep_s": dt})["physics"]["physics.timestep_s"] == dt
-    assert live.simulate({**vals, "physics.timestep_s": 0.0005}, t) != live.simulate({**vals, "physics.timestep_s": 0.0001}, t)
+    assert live.simulate({**vals, "physics.timestep_s": 0.0005}, t) != live.simulate(
+        {**vals, "physics.timestep_s": 0.0001}, t
+    )
 
 
 def test_every_physics_value_of_the_scene_is_written_into_the_model(sim6_scene):
     assert set(live.physics_keys()) == {k for k in base_keys("sim6") if k.startswith("physics.")}
-    vals = {**live.real_values(), "physics.joint.wrist_roll.damping": 0.77, "physics.actuator.gripper.kp": 9.5,
-            "physics.joint.elbow_flex.armature": 0.03, "physics.joint.gripper.frictionloss": 0.2,
-            "physics.jaw.friction": (1.1, 0.02, 0.002), "physics.tray.friction": (0.7, 0.004, 0.0002)}
+    vals = {
+        **live.real_values(),
+        "physics.joint.wrist_roll.damping": 0.77,
+        "physics.actuator.gripper.kp": 9.5,
+        "physics.joint.elbow_flex.armature": 0.03,
+        "physics.joint.gripper.frictionloss": 0.2,
+        "physics.jaw.friction": (1.1, 0.02, 0.002),
+        "physics.tray.friction": (0.7, 0.004, 0.0002),
+    }
     m, cfg = live._build(vals)
     for k, v in vals.items():
         got = cfg["physics"][k]
@@ -198,15 +215,18 @@ def test_every_physics_value_of_the_scene_is_written_into_the_model(sim6_scene):
     assert m.actuator_biasprm[a, 1] == -9.5  # a position servo's bias moves with its gain
 
 
-@pytest.mark.parametrize("key,value,match", [
-    ("physics.ball.restitution", 0.5, "no place for this physics value"),
-    ("physics.gravity_mps2", (0.0, -9.81), "3 numbers"),
-    ("physics.ball.mass_kg", True, "not a finite number"),
-    ("physics.ball.mass_kg", float("nan"), "not a finite number"),
-    ("physics.timestep_s", 0.00001, "too slow"),
-    ("geometry.ball.radius_m", 0.03, "pinned cell's geometry"),
-    ("geometry.nope.x", 1.0, "pinned cell's geometry"),
-])
+@pytest.mark.parametrize(
+    "key,value,match",
+    [
+        ("physics.ball.restitution", 0.5, "no place for this physics value"),
+        ("physics.gravity_mps2", (0.0, -9.81), "3 numbers"),
+        ("physics.ball.mass_kg", True, "not a finite number"),
+        ("physics.ball.mass_kg", float("nan"), "not a finite number"),
+        ("physics.timestep_s", 0.00001, "too slow"),
+        ("geometry.ball.radius_m", 0.03, "pinned cell's geometry"),
+        ("geometry.nope.x", 1.0, "pinned cell's geometry"),
+    ],
+)
 def test_what_the_trials_cannot_honour_is_refused_by_name(key, value, match):
     with pytest.raises(live.SceneNotHonoured, match=match):
         live.simulate({**live.real_values(), key: value}, {"force_n": 0.3, "duration_s": 0.07})
@@ -270,8 +290,16 @@ def _zero_sim(v, t):
 
 def _zero_fit(scene, floor):
     tr = [{"a": float(i + 1)} for i in range(24)]
-    return identify(scene, _zero_sim, [ParamSpec("physics.gravity_mps2", -1, 1, index=0)], tr, [0.0] * 24, seed=1,
-                    tolerance=TOL, noise_floor=floor)
+    return identify(
+        scene,
+        _zero_sim,
+        [ParamSpec("physics.gravity_mps2", -1, 1, index=0)],
+        tr,
+        [0.0] * 24,
+        seed=1,
+        tolerance=TOL,
+        noise_floor=floor,
+    )
 
 
 @pytest.mark.parametrize("floor", [1e-200, 5e-324, 1e-155, 0.0, -1e-4, float("nan"), float("inf")])
@@ -318,7 +346,9 @@ def test_restarts_0_is_exploration_only_and_never_usable(sim6_scene):
 
 def test_one_finished_start_of_two_is_not_usable(sim6_scene):
     """l3_probes_b: 1 of 2 starts finished passed "at least half". The random start is put where the sim fails."""
-    seed = next(s for s in range(50) if 0.005 + np.random.default_rng([s, 11]).uniform(0.1, 0.9, size=2)[0] * 0.095 > 0.07)
+    seed = next(
+        s for s in range(50) if 0.005 + np.random.default_rng([s, 11]).uniform(0.1, 0.9, size=2)[0] * 0.095 > 0.07
+    )
 
     def fragile(v, t):
         if v[MASS] > 0.06:
@@ -327,7 +357,9 @@ def test_one_finished_start_of_two_is_not_usable(sim6_scene):
 
     r = fit(sim6_scene, sim=fragile, restarts=1, seed=seed)
     assert r.starts_ok == 1 and 2 * r.starts_ok >= r.restarts + 1  # "at least half" holds, and must not be enough
-    assert not r.usable and any("needs at least 2 finished starts" in b and "(1 of 2 finished)" in b for b in r.blockers)
+    assert not r.usable and any(
+        "needs at least 2 finished starts" in b and "(1 of 2 finished)" in b for b in r.blockers
+    )
 
 
 def test_two_starts_that_finish_but_do_not_agree_give_no_scatter_and_no_usable_fit(sim6_scene):
@@ -358,8 +390,16 @@ def test_a_tightly_pinned_value_at_zero_near_zero_or_normal_is_ok(sim6_scene, tr
     noise = np.random.default_rng(5)
     obs = [0.5 * truth * t["a"] ** 2 + 0.1 * t["b"] + float(noise.normal(0, 1e-4)) for t in tr]
     g = ParamSpec("physics.gravity_mps2", -1.0, 1.0, index=0)
-    r = identify(sim6_scene, lambda v, t: 0.5 * v["physics.gravity_mps2"][0] * t["a"] ** 2 + 0.1 * t["b"], [g], tr, obs,
-                 seed=1, tolerance=TOL, noise_floor=1e-4)
+    r = identify(
+        sim6_scene,
+        lambda v, t: 0.5 * v["physics.gravity_mps2"][0] * t["a"] ** 2 + 0.1 * t["b"],
+        [g],
+        tr,
+        obs,
+        seed=1,
+        tolerance=TOL,
+        noise_floor=1e-4,
+    )
     assert r.statuses[g.name] == "ok", r.blockers
     assert r.fitted[0] == pytest.approx(truth, abs=1e-3)
 
@@ -393,7 +433,9 @@ def test_max_rel_value_err_at_its_edge_and_named_in_the_refusal(sim6_scene):
     over = _with_se(r, 0, limit * 1.01)
     assert over.status(0) == "imprecise" and not over.usable
     (why,) = [b for b in over.blockers if b.startswith(p.name)]
-    assert "MAX_REL_VALUE_ERR" in why and f"{limit * 1.01:.3g}" in why and f"{abs(x):.4g}" in why and f"{limit:.3g}" in why
+    assert (
+        "MAX_REL_VALUE_ERR" in why and f"{limit * 1.01:.3g}" in why and f"{abs(x):.4g}" in why and f"{limit:.3g}" in why
+    )
 
 
 def test_the_range_rule_and_an_infinite_error_bar_are_still_unidentifiable_and_say_why(sim6_scene):
@@ -419,7 +461,8 @@ def test_a_mass_written_by_the_runner_reaches_the_contact_solver(monkeypatch):
     xml = assets.asset_path(ASSET).read_text()
     xml = xml.replace('timestep="0.002"', 'timestep="0.0005"').replace(
         'size="0.02" mass="0.02" material="ball" condim="6"\n            friction="1.2 0.005 0.01"',
-        'size="0.02" mass="0.034" material="ball" condim="6"\n            friction="1.2 0.005 0.02"')
+        'size="0.02" mass="0.034" material="ball" condim="6"\n            friction="1.2 0.005 0.02"',
+    )
     assert 'mass="0.034"' in xml and 'timestep="0.0005"' in xml
     compiled = mujoco.MjModel.from_xml_string(xml)  # the same ball, its mass compiled in
     t = {"force_n": 0.3, "duration_s": 0.07}
@@ -429,10 +472,19 @@ def test_a_mass_written_by_the_runner_reaches_the_contact_solver(monkeypatch):
     assert written == pytest.approx(live.simulate({}, t), abs=1e-9)
 
 
-@pytest.mark.parametrize("trial", [{"force_n": 0.3, "duration_s": float("nan")}, {"force_n": 0.3, "duration_s": 0.0},
-                                   {"force_n": 0.3, "duration_s": -1.0}, {"force_n": float("inf"), "duration_s": 0.07},
-                                   {"force_n": True, "duration_s": 0.07}, {"force_n": 0.3},
-                                   {"force_n": 0.3, "duration_s": 0.07, "spin": 1.0}, {"force_n": 0.3, "duration_s": 0.6}])
+@pytest.mark.parametrize(
+    "trial",
+    [
+        {"force_n": 0.3, "duration_s": float("nan")},
+        {"force_n": 0.3, "duration_s": 0.0},
+        {"force_n": 0.3, "duration_s": -1.0},
+        {"force_n": float("inf"), "duration_s": 0.07},
+        {"force_n": True, "duration_s": 0.07},
+        {"force_n": 0.3},
+        {"force_n": 0.3, "duration_s": 0.07, "spin": 1.0},
+        {"force_n": 0.3, "duration_s": 0.6},
+    ],
+)
 def test_a_push_the_protocol_cannot_run_is_refused_not_read_as_zero(trial):
     """Grok: a NaN, 0 or negative duration applied no force and returned a clean 0.0 m."""
     with pytest.raises(live.TrialRefused):

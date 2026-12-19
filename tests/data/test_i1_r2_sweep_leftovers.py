@@ -4,6 +4,7 @@ A file put aside that is not the import's own and cannot go back to its name is 
 line, and the journal stays while anything the import touched is unresolved. Every later sweep settles what an
 earlier one left aside (``*.removing``: delete the import's own, put back or surface anything else). The sweep runs
 under ``ctrl_c_held``. Each test here fails on 097b6bc."""
+
 from __future__ import annotations
 
 import os

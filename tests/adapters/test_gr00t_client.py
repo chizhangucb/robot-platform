@@ -1,6 +1,7 @@
 """The GR00T client (B03) against the fake GR00T server: what crosses GR00T's wire is checked, bound to its call and
 to the served model, sized before any parse, and every bad answer refused by name, never turned into a chunk. All
 over ipc sockets (the suite blocks TCP)."""
+
 import io
 import shutil
 import tempfile
@@ -28,8 +29,16 @@ def scripted(shift=0.0):
 
 
 def settings(p, keys=KEYS, **kw):
-    return {"observation_spec": p.observation_spec(), "action_spec": p.action_spec(), "horizon": p.horizon,
-            "dt": getattr(p, "dt", 0.05), "keys": keys, "action_keys": ACTION_KEYS, "timeout_s": 0.5, **kw}
+    return {
+        "observation_spec": p.observation_spec(),
+        "action_spec": p.action_spec(),
+        "horizon": p.horizon,
+        "dt": getattr(p, "dt", 0.05),
+        "keys": keys,
+        "action_keys": ACTION_KEYS,
+        "timeout_s": 0.5,
+        **kw,
+    }
 
 
 def state(x=0.0):
@@ -87,8 +96,9 @@ def test_a_server_as_shipped_without_rplat_info_is_refused_by_name():
         assert server.calls == 0
 
 
-@pytest.mark.parametrize("pin, match", [({"identity": "artifact:" + "a" * 64}, "identity"),
-                                        ({"server_version": "fake_gr00t/2"}, "version")])
+@pytest.mark.parametrize(
+    "pin, match", [({"identity": "artifact:" + "a" * 64}, "identity"), ({"server_version": "fake_gr00t/2"}, "version")]
+)
 def test_a_pinned_identity_or_version_that_differs_is_refused(served, pin, match):
     with pytest.raises(ServerRefused, match=match):
         Gr00tPolicy.connect(served.url, **settings(served.policy, **pin))
@@ -96,22 +106,27 @@ def test_a_pinned_identity_or_version_that_differs_is_refused(served, pin, match
 
 
 def _mc(**change):
-    base = {"state": {"modality_keys": ["arm"], "delta_indices": [0]},
-            "action": {"modality_keys": ["arm", "gripper"], "delta_indices": list(range(10))}}
+    base = {
+        "state": {"modality_keys": ["arm"], "delta_indices": [0]},
+        "action": {"modality_keys": ["arm", "gripper"], "delta_indices": list(range(10))},
+    }
     base.update(change)
     return {k: {"__ModalityConfig__": True, "as_json": v} for k, v in base.items() if v is not None}
 
 
-@pytest.mark.parametrize("mc, match", [
-    (_mc(action={"modality_keys": ["gripper", "arm"], "delta_indices": list(range(10))}), "action keys"),
-    (_mc(action={"modality_keys": ["arm", "gripper"], "delta_indices": list(range(16))}), "horizon"),
-    (_mc(action=None), "action keys are None"),
-    (_mc(state={"modality_keys": ["other"], "delta_indices": [0]}), "no state key 'arm'"),
-    (_mc(state={"modality_keys": ["arm"], "delta_indices": [-1, 0]}), "takes 2 steps"),
-    (_mc(state={"modality_keys": "arm", "delta_indices": [0]}), "no modality_keys"),
-    ({"error": "boom"}, "boom"),
-    ([1], "not a map"),
-])
+@pytest.mark.parametrize(
+    "mc, match",
+    [
+        (_mc(action={"modality_keys": ["gripper", "arm"], "delta_indices": list(range(10))}), "action keys"),
+        (_mc(action={"modality_keys": ["arm", "gripper"], "delta_indices": list(range(16))}), "horizon"),
+        (_mc(action=None), "action keys are None"),
+        (_mc(state={"modality_keys": ["other"], "delta_indices": [0]}), "no state key 'arm'"),
+        (_mc(state={"modality_keys": ["arm"], "delta_indices": [-1, 0]}), "takes 2 steps"),
+        (_mc(state={"modality_keys": "arm", "delta_indices": [0]}), "no modality_keys"),
+        ({"error": "boom"}, "boom"),
+        ([1], "not a map"),
+    ],
+)
 def test_a_modality_config_that_does_not_fit_the_config_is_refused(served, mc, match):
     served.modality_override = mc
     with pytest.raises(ServerRefused, match=match):
@@ -163,17 +178,20 @@ def test_a_restarted_server_serving_another_policy_never_answers_a_call(short_di
 # ---------------------------------------------------------------- hostile replies
 
 
-@pytest.mark.parametrize("fault, error, match", [
-    ("huge", ReplyTooLarge, "before any parse"),
-    ("wrong_shape", RemotePolicyError, "shape"),
-    ("replay", WrongReply, "answers call"),
-    ("stall", RemoteTimeout, "within"),
-    ("error", RemotePolicyError, "server failed: fake failure"),
-    ("nan", RemotePolicyError, "NaN"),
-    ("other_identity", WrongReply, "identity"),
-    ("no_echo", WrongReply, "answers call 'None'"),
-    ("multipart", RemotePolicyError, "more than one part"),
-])
+@pytest.mark.parametrize(
+    "fault, error, match",
+    [
+        ("huge", ReplyTooLarge, "before any parse"),
+        ("wrong_shape", RemotePolicyError, "shape"),
+        ("replay", WrongReply, "answers call"),
+        ("stall", RemoteTimeout, "within"),
+        ("error", RemotePolicyError, "server failed: fake failure"),
+        ("nan", RemotePolicyError, "NaN"),
+        ("other_identity", WrongReply, "identity"),
+        ("no_echo", WrongReply, "answers call 'None'"),
+        ("multipart", RemotePolicyError, "more than one part"),
+    ],
+)
 def test_a_bad_reply_is_refused_by_name_and_the_next_call_works(served, client, fault, error, match):
     first = client.infer(state())
     served.fault, served.stall_s = fault, 0.6  # one REP thread: held this long, then it answers the next request
@@ -199,8 +217,13 @@ def test_video_must_be_uint8():
     with FakeGr00tServer(p, keys, ACTION_KEYS) as server:
         c = Gr00tPolicy.connect(server.url, **{**settings(p, keys), "horizon": 4, "dt": 0.05})
         try:
-            inp = PolicyInput(observations={"follower/joint_states": np.zeros(6, np.float32),
-                                            "cam_top": np.zeros((48, 64, 3), np.float32)}, instruction="go")
+            inp = PolicyInput(
+                observations={
+                    "follower/joint_states": np.zeros(6, np.float32),
+                    "cam_top": np.zeros((48, 64, 3), np.float32),
+                },
+                instruction="go",
+            )
             with pytest.raises(ValueError, match="uint8"):
                 c.infer(inp)
             assert server.calls == 0
@@ -221,16 +244,23 @@ def _nd(change=None):
     return {b"nd": True, b"type": "<f4", b"kind": b"", b"shape": [2], b"data": b"\0" * 8, **(change or {})}
 
 
-@pytest.mark.parametrize("bad, match", [
-    ({"__ndarray_class__": True, "as_npy": _npy(np.array([{}], dtype=object), allow_pickle=True)}, "dtype"),
-    ({"__ndarray_class__": True, "as_npy": _npy(np.zeros(2, ">f4"))}, "dtype"),
-    ({"__ndarray_class__": True, "as_npy": _npy(np.zeros(2, "<f4"))[:-1]}, "bytes"),
-    ({"__ndarray_class__": True, "as_npy": b"\x93NUMPY\x01\x00" + (5000).to_bytes(2, "little") + b" " * 5000},
-     "header"),
-    ({"__ndarray_class__": True}, "malformed"),
-    (_nd({b"kind": b"O"}), "object"), (_nd({b"type": "|O"}), "dtype"), (_nd({b"data": b"\0" * 9}), "bytes"),
-    ({**_nd(), b"extra": 1}, "malformed"),
-])
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"__ndarray_class__": True, "as_npy": _npy(np.array([{}], dtype=object), allow_pickle=True)}, "dtype"),
+        ({"__ndarray_class__": True, "as_npy": _npy(np.zeros(2, ">f4"))}, "dtype"),
+        ({"__ndarray_class__": True, "as_npy": _npy(np.zeros(2, "<f4"))[:-1]}, "bytes"),
+        (
+            {"__ndarray_class__": True, "as_npy": b"\x93NUMPY\x01\x00" + (5000).to_bytes(2, "little") + b" " * 5000},
+            "header",
+        ),
+        ({"__ndarray_class__": True}, "malformed"),
+        (_nd({b"kind": b"O"}), "object"),
+        (_nd({b"type": "|O"}), "dtype"),
+        (_nd({b"data": b"\0" * 9}), "bytes"),
+        ({**_nd(), b"extra": 1}, "malformed"),
+    ],
+)
 def test_only_checked_arrays_are_decoded(bad, match):
     with pytest.raises(ValueError, match=match):
         gr00t.unpack(msgpack.packb({"a": bad}), max_len=64, what="x")
@@ -238,12 +268,18 @@ def test_only_checked_arrays_are_decoded(bad, match):
 
 def test_both_array_forms_fortran_order_scalars_and_modality_configs_decode():
     f = np.asfortranarray(np.arange(6, dtype="<f8").reshape(2, 3))
-    got = gr00t.unpack(msgpack.packb({
-        "f": {"__ndarray_class__": True, "as_npy": _npy(f)},
-        "n": {b"nd": True, b"type": "<f4", b"kind": b"", b"shape": [2], b"data": np.ones(2, "<f4").tobytes()},
-        "s": {b"nd": False, b"type": "<i8", b"kind": b"", b"data": np.int64(7).tobytes()},
-        "m": {"__ModalityConfig__": True, "as_json": '{"modality_keys": ["a"], "delta_indices": [0]}'},
-    }), max_len=64, what="x")
+    got = gr00t.unpack(
+        msgpack.packb(
+            {
+                "f": {"__ndarray_class__": True, "as_npy": _npy(f)},
+                "n": {b"nd": True, b"type": "<f4", b"kind": b"", b"shape": [2], b"data": np.ones(2, "<f4").tobytes()},
+                "s": {b"nd": False, b"type": "<i8", b"kind": b"", b"data": np.int64(7).tobytes()},
+                "m": {"__ModalityConfig__": True, "as_json": '{"modality_keys": ["a"], "delta_indices": [0]}'},
+            }
+        ),
+        max_len=64,
+        what="x",
+    )
     assert got["f"].tolist() == f.tolist() and got["n"].tolist() == [1.0, 1.0] and got["s"] == 7
     assert got["m"] == {"modality_keys": ["a"], "delta_indices": [0]}
 
@@ -259,16 +295,19 @@ def test_what_the_client_sends_is_what_gr00t_reads():
 # ---------------------------------------------------------------- settings and Ctrl-C
 
 
-@pytest.mark.parametrize("kw, match", [
-    ({"keys": {"follower/joint_states": "video.arm"}}, "maps to state"),
-    ({"keys": {"follower/joint_states": "arm"}}, "maps to state"),
-    ({"keys": {"follower/joint_states": "state."}}, "maps to state"),
-    ({"action_keys": [["arm", 5]]}, "sum to 5"),
-    ({"action_keys": [["arm", 5], ["arm", 1]]}, "twice"),
-    ({"action_keys": [["arm", 5.0], ["gripper", 1]]}, "width"),
-    ({"action_keys": "arm"}, "pairs"),
-    ({"horizon": 3000}, "cap"),
-])
+@pytest.mark.parametrize(
+    "kw, match",
+    [
+        ({"keys": {"follower/joint_states": "video.arm"}}, "maps to state"),
+        ({"keys": {"follower/joint_states": "arm"}}, "maps to state"),
+        ({"keys": {"follower/joint_states": "state."}}, "maps to state"),
+        ({"action_keys": [["arm", 5]]}, "sum to 5"),
+        ({"action_keys": [["arm", 5], ["arm", 1]]}, "twice"),
+        ({"action_keys": [["arm", 5.0], ["gripper", 1]]}, "width"),
+        ({"action_keys": "arm"}, "pairs"),
+        ({"horizon": 3000}, "cap"),
+    ],
+)
 def test_bad_settings_are_refused_by_name(kw, match):
     with pytest.raises(ValueError, match=match):
         Gr00tPolicy("ipc:///tmp/x.sock", **{**settings(scripted()), **kw})
@@ -321,8 +360,13 @@ def test_an_instruction_that_is_not_text_is_refused_before_anything_is_sent(inst
     with FakeGr00tServer(p, keys, ACTION_KEYS) as server:
         c = Gr00tPolicy.connect(server.url, **{**settings(p, keys), "horizon": 4, "dt": 0.05})
         try:
-            inp = PolicyInput(observations={"follower/joint_states": np.zeros(6, np.float32),
-                                            "cam_top": np.zeros((48, 64, 3), np.uint8)}, instruction=instruction)
+            inp = PolicyInput(
+                observations={
+                    "follower/joint_states": np.zeros(6, np.float32),
+                    "cam_top": np.zeros((48, 64, 3), np.uint8),
+                },
+                instruction=instruction,
+            )
             with pytest.raises(ValueError, match="instruction"):
                 c.infer(inp)
             assert server.calls == 0

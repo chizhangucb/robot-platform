@@ -1,6 +1,7 @@
 """Lesson: preflight before spend. Smoke-load the model, fail on a silent fallback init, check gated access, tokens
 and the dataset revision, show the cost, and require a yes above the threshold. A job that fails preflight never
 reaches the ledger."""
+
 from __future__ import annotations
 
 import pytest
@@ -30,8 +31,17 @@ def by_name(pf):
 def test_preflight_names_every_check_and_shows_the_cost(trained):
     pf = preflight(trained.platform, cfg(), trained.revised.revision.id, workspace_id=WS)
     assert pf.ok, pf.problems
-    assert list(by_name(pf)) == ["recipe", "revision", "stats", "audit", "model", "base", "access",
-                                 "compute", "estimate"]
+    assert list(by_name(pf)) == [
+        "recipe",
+        "revision",
+        "stats",
+        "audit",
+        "model",
+        "base",
+        "access",
+        "compute",
+        "estimate",
+    ]
     assert pf.estimate.amount == 0 and pf.estimate.basis == LOCAL_BASIS  # labelled with how it was made
     assert "no remote model, dataset or token" in by_name(pf)["access"].detail
     assert "0.00 USD" in pf.text().replace("estimate 0.00 USD", "0.00 USD")
@@ -88,8 +98,15 @@ def test_above_the_threshold_preflight_shows_the_cost_and_the_job_waits_for_a_ye
     p = trained.platform
     jobs = len(p.meta.find(TrainingJob))
     with pytest.raises(ApprovalNeeded) as e:
-        submit(p, cfg(), revision_id=trained.revised.revision.id, member_id=MEM, workspace_id=WS,
-               policy=policy(cap="50.00", ask="5.00"), quote=estimate("7.50", provider="local"))
+        submit(
+            p,
+            cfg(),
+            revision_id=trained.revised.revision.id,
+            member_id=MEM,
+            workspace_id=WS,
+            policy=policy(cap="50.00", ask="5.00"),
+            quote=estimate("7.50", provider="local"),
+        )
     assert "7.50 USD, above the ask threshold 5.00" in str(e.value)
     assert len(p.meta.find(TrainingJob)) == jobs  # nothing started
     assert Ledger(p.meta, WS, policy()).state().rows == []

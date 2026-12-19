@@ -1,6 +1,7 @@
 """T1: generated twin data is full length, states the rate it is stamped at, carries outcomes and velocities, keeps
 a home-relative raw key, trains and never scores, shows in lineage, and says where it came from in a LeRobot export
 (CHI-1005, CHI-1015, CHI-1019 item 3)."""
+
 import json
 import shutil
 from types import SimpleNamespace
@@ -23,21 +24,43 @@ from rplat.twin.generate import GenerateRefused, GeneratorSettings, generate
 
 
 def _snapshot(rig, hz):  # noqa: F811
-    return save_snapshot(rig.platform.meta, rig.station, StationSnapshot(
-        workspace_id=rig.ws, station_id=rig.station.id, version=2, devices=rig.snap.devices, control_hz=hz))
+    return save_snapshot(
+        rig.platform.meta,
+        rig.station,
+        StationSnapshot(
+            workspace_id=rig.ws, station_id=rig.station.id, version=2, devices=rig.snap.devices, control_hz=hz
+        ),
+    )
 
 
 def _generate_at(rig, snap, hz, **kw):  # noqa: F811
     settings = GeneratorSettings(seed=1, count=kw.pop("count", 2), steps=kw.pop("steps", None), hz=hz, **kw)
-    return generate(rig.ds, rig.rev, rig.scene, rig.state, settings, twin_id=rig.twin.id,
-                    out_dir=rig.home / "sessions", station_id=rig.station.id, snapshot_id=snap.id,
-                    snapshot_digest=snap.digest)
+    return generate(
+        rig.ds,
+        rig.rev,
+        rig.scene,
+        rig.state,
+        settings,
+        twin_id=rig.twin.id,
+        out_dir=rig.home / "sessions",
+        station_id=rig.station.id,
+        snapshot_id=snap.id,
+        snapshot_digest=snap.digest,
+    )
 
 
 def _add_demos(rig, name, seeds, steps):  # noqa: F811
     path = rig.home / f"{name}.mcap"
-    record_reference(path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-                     snapshot_digest=rig.snap.digest, task_id=rig.task, seeds=seeds, steps=steps)
+    record_reference(
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seeds=seeds,
+        steps=steps,
+    )
     report = gate_session(path)
     assert not report.failed, report.failed
     rig.ds.index.ingest(path)
@@ -61,9 +84,17 @@ def test_the_default_episode_is_a_full_episode_at_the_rate_it_is_stamped():
 def test_default_episodes_pass_against_full_length_demos_where_stubs_do_not(tmp_path):
     rig = make_rig(tmp_path)  # noqa: F811
     sid = _add_demos(rig, "full", (5, 6), FULL_STEPS)  # seeds that land the ball, as seeds 1 and 2 do
-    full = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "full demos", "task": rig.task, "sessions": [sid],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})).revision
+    full = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "full demos",
+                "task": rig.task,
+                "sessions": [sid],
+                "steps": [{"step": "split", "params": {"eval_fraction": 0}}],
+            }
+        ),
+    ).revision
     rig.rev = full
     with pytest.raises(GenerateRefused, match="action distribution differs"):
         _gen(rig, steps=GEN_STEPS)  # the old default: a stub prefix of the path
@@ -80,14 +111,32 @@ def test_a_rate_other_than_the_snapshot_states_is_refused_before_anything_runs(r
         _generate_at(rig, snap30, 50.0, steps=GEN_STEPS)
     assert not list((rig.home / "sessions").glob("*.mcap"))
     with pytest.raises(GenerateRefused, match="is not stored"):
-        generate(rig.ds, rig.rev, rig.scene, rig.state, GeneratorSettings(seed=1, count=1, steps=4),
-                 twin_id=rig.twin.id, out_dir=rig.home / "sessions", station_id=rig.station.id,
-                 snapshot_id="snap_0000000000000000", snapshot_digest=rig.snap.digest)
+        generate(
+            rig.ds,
+            rig.rev,
+            rig.scene,
+            rig.state,
+            GeneratorSettings(seed=1, count=1, steps=4),
+            twin_id=rig.twin.id,
+            out_dir=rig.home / "sessions",
+            station_id=rig.station.id,
+            snapshot_id="snap_0000000000000000",
+            snapshot_digest=rig.snap.digest,
+        )
     with pytest.raises(GenerateRefused, match="digest"):
         _generate_at_digest = GeneratorSettings(seed=1, count=1, steps=4)
-        generate(rig.ds, rig.rev, rig.scene, rig.state, _generate_at_digest, twin_id=rig.twin.id,
-                 out_dir=rig.home / "sessions", station_id=rig.station.id, snapshot_id=rig.snap.id,
-                 snapshot_digest="ab" * 32)
+        generate(
+            rig.ds,
+            rig.rev,
+            rig.scene,
+            rig.state,
+            _generate_at_digest,
+            twin_id=rig.twin.id,
+            out_dir=rig.home / "sessions",
+            station_id=rig.station.id,
+            snapshot_id=rig.snap.id,
+            snapshot_digest="ab" * 32,
+        )
 
 
 def test_generated_frames_are_stamped_at_the_snapshot_rate(rig):  # noqa: F811
@@ -170,9 +219,17 @@ def test_revise_with_a_split_puts_no_generated_episode_in_eval(rig):  # noqa: F8
     done = _gen(rig, count=3, steps=GEN_STEPS)
     second = _add_demos(rig, "real2", (5, 6), GEN_STEPS)
     demos = sorted({rig.ds.episode(e).session_id for e in rig.rev.episode_ids})
-    rev = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "mix", "task": rig.task, "sessions": [*demos, second, done.session_id],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0.5, "seed": 3}}]})).revision
+    rev = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "mix",
+                "task": rig.task,
+                "sessions": [*demos, second, done.session_id],
+                "steps": [{"step": "split", "params": {"eval_fraction": 0.5, "seed": 3}}],
+            }
+        ),
+    ).revision
     by_role = {s.role: set(s.episode_ids) for s in rev.splits}
     assert set(done.episode_ids) <= by_role["train"]
     assert by_role["eval"] and not by_role["eval"] & set(done.episode_ids)
@@ -183,9 +240,17 @@ def test_revise_with_a_split_puts_no_generated_episode_in_eval(rig):  # noqa: F8
 
 def test_data_lineage_shows_the_twin_generate_derivation(rig):  # noqa: F811
     done = _gen(rig, count=2, steps=GEN_STEPS)
-    rev = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "cotrain", "task": rig.task, "sessions": [done.session_id],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})).revision
+    rev = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "cotrain",
+                "task": rig.task,
+                "sessions": [done.session_id],
+                "steps": [{"step": "split", "params": {"eval_fraction": 0}}],
+            }
+        ),
+    ).revision
     info = lineage(rig.ds, rev.id)
     ses = {s["session_id"]: s for s in info["sessions"]}[done.session_id]
     [made] = ses["made_by"]
@@ -207,9 +272,17 @@ def _exported(rig, tmp_path, count=2):  # noqa: F811
     for eid in done.episode_ids:
         grant(rig, eid, "lerobot")
     rig.ds.refresh()
-    rev = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "gen", "task": rig.task, "sessions": [done.session_id],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}}]})).revision
+    rev = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "gen",
+                "task": rig.task,
+                "sessions": [done.session_id],
+                "steps": [{"step": "split", "params": {"eval_fraction": 0}}],
+            }
+        ),
+    ).revision
     out = tmp_path / "export"
     export_revision(rig.ds, rev, "lerobot", out, fps=50)
     return done, out
@@ -300,14 +373,24 @@ def test_a_generated_episode_is_never_held_out(rig):  # noqa: F811
     done = _gen(rig, count=2, steps=GEN_STEPS)
     second = _add_demos(rig, "real2", (5, 6), GEN_STEPS)
     demos = sorted({rig.ds.episode(e).session_id for e in rig.rev.episode_ids})
-    recipe = {"name": "held", "task": rig.task, "sessions": [*demos, second, done.session_id],
-              "steps": [{"step": "split", "params": {"eval_fraction": 0.0}}]}
+    recipe = {
+        "name": "held",
+        "task": rig.task,
+        "sessions": [*demos, second, done.session_id],
+        "steps": [{"step": "split", "params": {"eval_fraction": 0.0}}],
+    }
     with pytest.raises(ValueError, match=f"episode {done.episode_ids[0]} is generated data, which never scores"):
-        revise(rig.ds, RevisionRecipe.from_dict({**recipe, "held_out": {"episodes": [done.episode_ids[0]]}}),
-               member_id=new_id("mem"))
+        revise(
+            rig.ds,
+            RevisionRecipe.from_dict({**recipe, "held_out": {"episodes": [done.episode_ids[0]]}}),
+            member_id=new_id("mem"),
+        )
     # a set locked before this rule (straight into the store) still never puts generated data in eval
-    rig.ds.meta.put(HeldOutSet(workspace_id=rig.ws, name="old", task_id=rig.task, episode_ids=done.episode_ids,
-                               locked_by=new_id("mem")))
+    rig.ds.meta.put(
+        HeldOutSet(
+            workspace_id=rig.ws, name="old", task_id=rig.task, episode_ids=done.episode_ids, locked_by=new_id("mem")
+        )
+    )
     out = revise(rig.ds, RevisionRecipe.from_dict({**recipe, "name": "after"}), member_id=new_id("mem"))
     assert not set(out.revision.episodes_in("eval")) & set(done.episode_ids)
     assert not set(out.revision.episode_ids) & set(done.episode_ids)
@@ -342,7 +425,13 @@ def test_a_held_out_draw_never_takes_a_generated_session(rig):  # noqa: F811
 
     done = _gen(rig, count=2, steps=GEN_STEPS)
     demo = rig.rev.episode_ids[0]
-    held = lock_held_out(rig.ds, workspace_id=rig.ws, task_id=rig.task, member_id=new_id("mem"), fraction=1.0,
-                         candidates=[demo, *done.episode_ids])
+    held = lock_held_out(
+        rig.ds,
+        workspace_id=rig.ws,
+        task_id=rig.task,
+        member_id=new_id("mem"),
+        fraction=1.0,
+        candidates=[demo, *done.episode_ids],
+    )
     assert held is not None and not set(held.episode_ids) & set(done.episode_ids)
     assert done.session_id not in held_out_sessions(rig.ds, rig.ws)

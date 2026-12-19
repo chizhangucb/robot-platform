@@ -1,4 +1,5 @@
 """A small analytic stand-in for a simulator, so the fit logic is tested without MuJoCo."""
+
 import json
 import re
 
@@ -26,7 +27,10 @@ def toy_extra(values, trial):
 
 def make_trials(n, seed=0):
     rng = np.random.default_rng(seed)
-    return [{"a": round(float(a), 5), "b": round(float(b), 5)} for a, b in zip(rng.uniform(0.1, 1.0, n), rng.uniform(0.0, 0.5, n))]
+    return [
+        {"a": round(float(a), 5), "b": round(float(b), 5)}
+        for a, b in zip(rng.uniform(0.1, 1.0, n), rng.uniform(0.0, 0.5, n))
+    ]
 
 
 def real(trials, sim=toy, mass=HIDDEN_MASS, roll=HIDDEN_ROLL, noise=0.0, seed=0):

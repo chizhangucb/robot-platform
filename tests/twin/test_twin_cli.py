@@ -1,4 +1,5 @@
 """B08 live: build an L1 twin of sim6; status shows L1 and blocks an L2-only decision."""
+
 import json
 
 import pytest

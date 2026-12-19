@@ -1,4 +1,5 @@
 """The takeover rig from ``tests/rescue/takeover_kit.py``."""
+
 import sys
 from pathlib import Path
 

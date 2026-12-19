@@ -33,11 +33,11 @@ def env():
     s1 = meta.put(Station(workspace_id=ws, name="first")).id
     s2 = meta.put(Station(workspace_id=ws, name="second")).id
     token = sign("alice", "alice@example.com")
-    mid = access.add_member(owner, ws, email="alice@example.com", roles=[OPERATOR],
-                            station_ids=[s1])["member_id"]
+    mid = access.add_member(owner, ws, email="alice@example.com", roles=[OPERATOR], station_ids=[s1])["member_id"]
     access.authorize(token, ws, "workspace:read", fresh=True)
-    return SimpleNamespace(meta=meta, login=login, a=access, owner=owner, ws=ws, s1=s1, s2=s2,
-                           token=token, mid=mid, sign=sign)
+    return SimpleNamespace(
+        meta=meta, login=login, a=access, owner=owner, ws=ws, s1=s1, s2=s2, token=token, mid=mid, sign=sign
+    )
 
 
 def member(e, subject, role=OPERATOR, stations=(), ws=None):
@@ -49,8 +49,13 @@ def member(e, subject, role=OPERATOR, stations=(), ws=None):
 
 
 def bound(e, m, email, subject=None, ws=None):
-    return e.meta.put(Event(workspace_id=ws or m.workspace_id, type="member_bound",
-                            data={"member_id": m.id, "subject": subject or m.login_subject, "email": email}))
+    return e.meta.put(
+        Event(
+            workspace_id=ws or m.workspace_id,
+            type="member_bound",
+            data={"member_id": m.id, "subject": subject or m.login_subject, "email": email},
+        )
+    )
 
 
 def assert_removed(e, token=None):
@@ -117,7 +122,12 @@ def test_claim_started_before_removal_cannot_repopulate_cache(env, monkeypatch):
 
     def put(record):
         nonlocal armed
-        if armed and isinstance(record, Event) and record.type == "member_bound" and record.data.get("member_id") == waiting.id:
+        if (
+            armed
+            and isinstance(record, Event)
+            and record.type == "member_bound"
+            and record.data.get("member_id") == waiting.id
+        ):
             armed = False
             e.a.remove_member(e.owner, e.ws, waiting.id)
             assert e.meta.get(Member, waiting.id).login_subject is None
@@ -304,8 +314,11 @@ def test_many_events_lookup_time(env):
     n = 1500
     for i in reversed(range(n)):
         for subject in (f"chain-{i + 1}", f"chain-{i}"):
-            e.meta.put(Event(workspace_id=e.ws, type="member_bound",
-                             data={"subject": subject, "email": f"chain-{i}@example.com"}))
+            e.meta.put(
+                Event(
+                    workspace_id=e.ws, type="member_bound", data={"subject": subject, "email": f"chain-{i}@example.com"}
+                )
+            )
     target = member(e, f"chain-{n}")
     started = perf_counter()
     same = e.a._person(scoped(e.meta, e.ws), ["chain-0"], "person")

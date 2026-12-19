@@ -14,6 +14,7 @@ with the unmet requirement named. Run with ``-s --force-enable-socket`` to see t
    nothing differs, nothing unsynced. The server's Postgres holds the session.
 5. ``docker compose down -v`` on this test's own project only, whatever happened.
 """
+
 from __future__ import annotations
 
 import os
@@ -26,20 +27,24 @@ import pytest
 from deploy_kit import COMPOSE, fresh_secrets, write_env, write_secrets
 
 BUDGET_S = 60.0
-pytestmark = pytest.mark.skipif(os.environ.get("RPLAT_DEPLOY_LIVE") != "1",
-                                reason="env:RPLAT_DEPLOY_LIVE=1 not set (builds images and runs containers)")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RPLAT_DEPLOY_LIVE") != "1",
+    reason="env:RPLAT_DEPLOY_LIVE=1 not set (builds images and runs containers)",
+)
 #: a public address and a public name: neither may be reachable from inside the stack
-PROBE = ("import socket, sys\n"
-         "out = []\n"
-         "try:\n"
-         "    socket.getaddrinfo('example.com', 443); out.append('dns: resolved example.com')\n"
-         "except OSError as e:\n"
-         "    out.append(f'dns: no ({type(e).__name__}: {e})')\n"
-         "try:\n"
-         "    socket.create_connection(('1.1.1.1', 443), timeout=3).close(); out.append('tcp: reached 1.1.1.1:443')\n"
-         "except OSError as e:\n"
-         "    out.append(f'tcp: no ({type(e).__name__}: {e})')\n"
-         "print('; '.join(out)); sys.exit(1 if any('reached' in o or 'resolved' in o for o in out) else 0)\n")
+PROBE = (
+    "import socket, sys\n"
+    "out = []\n"
+    "try:\n"
+    "    socket.getaddrinfo('example.com', 443); out.append('dns: resolved example.com')\n"
+    "except OSError as e:\n"
+    "    out.append(f'dns: no ({type(e).__name__}: {e})')\n"
+    "try:\n"
+    "    socket.create_connection(('1.1.1.1', 443), timeout=3).close(); out.append('tcp: reached 1.1.1.1:443')\n"
+    "except OSError as e:\n"
+    "    out.append(f'tcp: no ({type(e).__name__}: {e})')\n"
+    "print('; '.join(out)); sys.exit(1 if any('reached' in o or 'resolved' in o for o in out) else 0)\n"
+)
 
 
 def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
@@ -54,8 +59,9 @@ def stack(tmp_path):
     project = f"rplat-c11-test-{secrets.token_hex(3)}"
     values = fresh_secrets()
     folder = write_secrets(tmp_path / "secrets", values)
-    env_file = write_env(tmp_path / "site.env", {"RPLAT_SECRETS_DIR": str(folder),
-                                                 "RPLAT_PORT": str(18000 + secrets.randbelow(999))})
+    env_file = write_env(
+        tmp_path / "site.env", {"RPLAT_SECRETS_DIR": str(folder), "RPLAT_PORT": str(18000 + secrets.randbelow(999))}
+    )
     base = [docker, "compose", "-f", str(COMPOSE), "-p", project, "--env-file", str(env_file)]
     try:
         yield docker, project, base, env_file, values
@@ -84,8 +90,10 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
     assert up_s <= BUDGET_S
 
     port = dict(ln.split("=", 1) for ln in env_file.read_text().split())["RPLAT_PORT"]
-    codes = {p: _run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", f"http://127.0.0.1:{port}{p}"]).stdout
-             for p in ("/health", "/sessions")}
+    codes = {
+        p: _run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", f"http://127.0.0.1:{port}{p}"]).stdout
+        for p in ("/health", "/sessions")
+    }
     print(f"server on the published port: GET /health {codes['/health']}, GET /sessions {codes['/sessions']}")
     assert codes == {"/health": "200", "/sessions": "401"}
 
@@ -97,7 +105,9 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
         "container logs": _run([*base, "logs", "--no-color"]).stdout,
         f"config and layers of {len(images)} images": "".join(
             _run([docker, "image", "inspect", i]).stdout + _run([docker, "history", "--no-trunc", i]).stdout
-            for i in images)}
+            for i in images
+        ),
+    }
     for where, text in seen.items():
         found = _leaks(values, text)
         print(f"secret values in {where}: {found}")
@@ -109,19 +119,25 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
     internal = _run([docker, "network", "inspect", "-f", "{{.Internal}}", f"{project}_backend"]).stdout.strip()
     assert internal == "true"
     for cid in _run([*base, "ps", "-q"]).stdout.split():
-        nets = _run([docker, "inspect", "-f",
-                     "{{.Name}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", cid]).stdout.split()
+        nets = _run(
+            [docker, "inspect", "-f", "{{.Name}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", cid]
+        ).stdout.split()
         print(f"networks of {nets[0].lstrip('/')}: {' '.join(nets[1:])}")
         assert nets[1:] == [f"{project}_backend"]
 
     wget = "wget -q -T 3 -O /dev/null http://1.1.1.1/ 2>&1; echo wget exit $?; nslookup example.com 2>&1 | tail -1"
-    for svc, cmd in (("server", ["python", "-c", PROBE]), ("postgres", ["sh", "-c", wget]),
-                     ("gateway", ["sh", "-c", wget])):
+    for svc, cmd in (
+        ("server", ["python", "-c", PROBE]),
+        ("postgres", ["sh", "-c", wget]),
+        ("gateway", ["sh", "-c", wget]),
+    ):
         r = _run([*base, "exec", "-T", svc, *cmd], timeout=60)
         print(f"egress from {svc}: {' '.join(r.stdout.split())}")
         assert ("wget exit 0" not in r.stdout) and r.returncode == 0, r.stdout + r.stderr
-    st = _run([*base, "--profile", "demo", "run", "--rm", "--no-deps", "--entrypoint", "python", "station",
-               "-c", PROBE], timeout=120)
+    st = _run(
+        [*base, "--profile", "demo", "run", "--rm", "--no-deps", "--entrypoint", "python", "station", "-c", PROBE],
+        timeout=120,
+    )
     print(f"egress from station: {st.stdout.strip()}")
     assert st.returncode == 0, st.stdout + st.stderr
 
@@ -135,13 +151,24 @@ def test_compose_up_is_healthy_in_budget_and_the_demo_completes_with_no_route_ou
     assert not any(found.values())
     assert "0 differ; 0 not synced" in demo.stdout
 
-    q = ("select kind, count(*) from records where kind in ('station', 'session', 'episode', 'stream') "
-         "group by kind order by kind")
+    q = (
+        "select kind, count(*) from records where kind in ('station', 'session', 'episode', 'stream') "
+        "group by kind order by kind"
+    )
     rows = _run([*base, "exec", "-T", "postgres", "psql", "-U", "rplat", "-d", "rplat", "-At", "-c", q]).stdout
     print(f"server Postgres records: {' '.join(rows.split())}")
     got = dict(r.split("|") for r in rows.split())
     assert got.get("session") == "1" and int(got.get("episode", 0)) >= 1
-    health = _run([*base, "exec", "-T", "server", "python", "-c",
-                   "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8000/health').read().decode())"])
+    health = _run(
+        [
+            *base,
+            "exec",
+            "-T",
+            "server",
+            "python",
+            "-c",
+            "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8000/health').read().decode())",
+        ]
+    )
     print(f"server health with no route out: {health.stdout.strip()}")
     assert '"ok"' in health.stdout

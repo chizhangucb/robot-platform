@@ -1,6 +1,7 @@
 """``rplat web`` (CHI-1087): the web app on this machine over a demo home, signed in with a code printed in the
 terminal. Loopback only; the console login exists only inside ``rplat web``; a first sign-in makes the person an
 Admin, Engineer and Operator of the local workspace's simulated stations, and nothing anywhere else."""
+
 from __future__ import annotations
 
 import re
@@ -44,8 +45,12 @@ class Local:
         r = c.post("/web/login", data={"email": email}, headers=POST)
         assert r.status_code == 200, r.text
         ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
-        r = c.post("/web/login/code", data={"challenge": ch, "code": self.code_for(email), "email": email},
-                   headers=POST, follow_redirects=False)
+        r = c.post(
+            "/web/login/code",
+            data={"challenge": ch, "code": self.code_for(email), "email": email},
+            headers=POST,
+            follow_redirects=False,
+        )
         return r
 
 
@@ -104,10 +109,13 @@ def test_after_rplat_demo_a_sign_in_with_the_printed_code_shows_the_demo_round(l
     assert r.status_code == 303 and r.headers["location"] == "/web"
     rnd = next(x for x in local.plat.meta.find(Round) if x.workspace_id == WS)
     cmp_ = local.plat.meta.get(Comparison, rnd.comparison_id)
-    for path, needle in {"/web": WS, f"/web/workspaces/{WS}/rounds": rnd.id[:10],
-                         f"/web/workspaces/{WS}/rounds/{rnd.id}": cmp_.id,
-                         f"/web/workspaces/{WS}/comparisons/{cmp_.id}": cmp_.plan_id[:9],
-                         f"/web/workspaces/{WS}/lineage/{cmp_.id}": cmp_.candidate_id}.items():
+    for path, needle in {
+        "/web": WS,
+        f"/web/workspaces/{WS}/rounds": rnd.id[:10],
+        f"/web/workspaces/{WS}/rounds/{rnd.id}": cmp_.id,
+        f"/web/workspaces/{WS}/comparisons/{cmp_.id}": cmp_.plan_id[:9],
+        f"/web/workspaces/{WS}/lineage/{cmp_.id}": cmp_.candidate_id,
+    }.items():
         page = c.get(path, headers=HTML)
         assert page.status_code == 200 and needle in page.text, (path, page.text[:300])
 
@@ -129,8 +137,12 @@ def test_the_code_works_typed_lower_case_or_without_its_dash(local):
         c, email = local.browser(), f"p{i}@example.com"
         r = c.post("/web/login", data={"email": email}, headers=POST)
         ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
-        r = c.post("/web/login/code", data={"challenge": ch, "code": shape(local.code_for(email)), "email": email},
-                   headers=POST, follow_redirects=False)
+        r = c.post(
+            "/web/login/code",
+            data={"challenge": ch, "code": shape(local.code_for(email)), "email": email},
+            headers=POST,
+            follow_redirects=False,
+        )
         assert r.status_code == 303, r.text
 
 
@@ -156,8 +168,9 @@ def test_a_first_sign_in_grants_admin_engineer_operator_on_the_sim_stations_in_t
     assert [r.id for r in local.plat.meta.find(Role) if r.workspace_id == other.id] == before_other
     # granted by the local owner, the workspace's Admin
     owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
-    me = next(m for m in local.plat.meta.find(Member)
-              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    me = next(
+        m for m in local.plat.meta.find(Member) if m.workspace_id == WS and m.login_subject == "console:chi@example.com"
+    )
     assert {r.granted_by for r in local.plat.meta.find(Role) if r.member_id == me.id} == {owner.id}
 
 
@@ -184,8 +197,9 @@ def test_a_later_sign_in_grants_nothing_again(local):
     from rplat.schema import Event, Member
 
     assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
-    me = next(m for m in local.plat.meta.find(Member)
-              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    me = next(
+        m for m in local.plat.meta.find(Member) if m.workspace_id == WS and m.login_subject == "console:chi@example.com"
+    )
     owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
     # an Admin takes the Operator stations away; signing in again does not give them back
     with local.login.owner_token(owner.login_subject) as tok:
@@ -274,8 +288,9 @@ def test_simulated_stations_need_the_sim_name_a_snapshot_and_fake_arms(local, mo
     class RealArm:  # a registered robot adapter that does not state FAKE: it moves a real arm
         pass
 
-    monkeypatch.setattr(slots, "adapters", lambda slot: {**real_adapters(slot),
-                                                         **({"real_arm": RealArm} if slot == "robot" else {})})
+    monkeypatch.setattr(
+        slots, "adapters", lambda slot: {**real_adapters(slot), **({"real_arm": RealArm} if slot == "robot" else {})}
+    )
     meta = local.plat.meta
     (sim6,) = simulated_stations(meta)
     snap = meta.get(StationSnapshot, meta.get(Station, sim6).current_snapshot_id)
@@ -290,10 +305,14 @@ def test_simulated_stations_need_the_sim_name_a_snapshot_and_fake_arms(local, mo
     station(WS, "bench-1", snap.devices)  # not a station the web collect runs
     station(WS, "sim6", None)  # no snapshot: nothing says what it is
     station(_workspace(meta, "other").id, "sim6", snap.devices)  # another workspace
-    station(WS, "sim6", tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm" else d
-                              for d in snap.devices))  # a real arm
-    station(WS, "sim6", tuple(d.model_copy(update={"adapter": "no_such_arm"}) if d.kind == "arm" else d
-                              for d in snap.devices))  # an arm no adapter says anything about
+    station(
+        WS, "sim6", tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm" else d for d in snap.devices)
+    )  # a real arm
+    station(
+        WS,
+        "sim6",
+        tuple(d.model_copy(update={"adapter": "no_such_arm"}) if d.kind == "arm" else d for d in snap.devices),
+    )  # an arm no adapter says anything about
     station(WS, "sim6", tuple(d for d in snap.devices if d.kind != "arm") or None)  # no arm at all
     assert any(d.kind == "arm" for d in snap.devices)
     assert simulated_stations(meta) == (sim6,)
@@ -309,8 +328,9 @@ def test_loopback_hosts_are_taken(host):
     assert check_host(host) in {"127.0.0.1", "::1", "127.0.0.2"}
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "10.0.0.1", "example.com", "", " ", None,
-                                  "127.0.0.1.nip.io"])
+@pytest.mark.parametrize(
+    "host", ["0.0.0.0", "::", "192.168.1.20", "10.0.0.1", "example.com", "", " ", None, "127.0.0.1.nip.io"]
+)
 def test_a_non_loopback_host_is_refused_by_name(host):
     from rplat.api.local_web import LocalWebRefused, check_host
 
@@ -331,8 +351,12 @@ def test_rplat_web_refuses_a_non_loopback_host_before_serving(tmp_path, monkeypa
 @pytest.mark.parametrize("peer", ["192.168.1.20", "10.1.2.3", "testclient", "8.8.8.8"])
 def test_a_request_from_another_machine_is_refused_sign_in_included(local, peer):
     c = local.browser(peer=peer)
-    for method, path, data in (("get", "/web/login", None), ("post", "/web/login", {"email": "x@example.com"}),
-                               ("get", "/health", None), ("get", "/web", None)):
+    for method, path, data in (
+        ("get", "/web/login", None),
+        ("post", "/web/login", {"email": "x@example.com"}),
+        ("get", "/health", None),
+        ("get", "/web", None),
+    ):
         r = getattr(c, method)(path, headers=POST, **({"data": data} if data else {}))
         assert r.status_code == 403 and "not from this machine" in r.json()["detail"], (path, r.text)
     assert local.lines == []  # no code was ever made for it
@@ -342,7 +366,9 @@ def test_a_request_from_another_machine_is_refused_sign_in_included(local, peer)
 def test_a_request_naming_another_host_is_refused(local, host):
     """A page on another site whose name points at 127.0.0.1 (DNS rebinding) sends its own name as Host."""
     c = local.browser()
-    r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, "host": host, "origin": f"http://{host}"})
+    r = c.post(
+        "/web/login", data={"email": "x@example.com"}, headers={**HTML, "host": host, "origin": f"http://{host}"}
+    )
     assert r.status_code == 403 and "Host" in r.json()["detail"]
     assert local.lines == []
 
@@ -392,11 +418,13 @@ def test_a_websocket_from_another_machine_is_closed():
         sent.append(msg)
 
     mw = LocalOnly(app, frozenset({f"127.0.0.1:{PORT}"}))
-    asyncio.run(mw({"type": "websocket", "client": ("10.0.0.5", 1), "headers": [(b"host", b"127.0.0.1:8765")]},
-                   receive, send))
+    asyncio.run(
+        mw({"type": "websocket", "client": ("10.0.0.5", 1), "headers": [(b"host", b"127.0.0.1:8765")]}, receive, send)
+    )
     assert not called and sent == [{"type": "websocket.close", "code": 4403, "reason": "rplat web: local only"}]
-    asyncio.run(mw({"type": "websocket", "client": ("127.0.0.1", 1), "headers": [(b"host", b"127.0.0.1:8765")]},
-                   receive, send))
+    asyncio.run(
+        mw({"type": "websocket", "client": ("127.0.0.1", 1), "headers": [(b"host", b"127.0.0.1:8765")]}, receive, send)
+    )
     assert len(called) == 1
     asyncio.run(mw({"type": "websocket", "client": None, "headers": []}, receive, send))  # no peer: refused
     assert len(called) == 1
@@ -503,8 +531,13 @@ def test_the_session_cookie_is_httponly_same_site_and_not_secure_only_over_http(
 
 def test_sign_in_posted_from_another_site_is_refused_and_prints_no_code(local):
     c = local.browser()
-    for headers in ({"origin": "https://evil.example"}, {}, {"sec-fetch-site": "cross-site"},
-                    {"origin": f"https://127.0.0.1:{PORT}"}, {"origin": f"http://localhost:{PORT}"}):
+    for headers in (
+        {"origin": "https://evil.example"},
+        {},
+        {"sec-fetch-site": "cross-site"},
+        {"origin": f"https://127.0.0.1:{PORT}"},
+        {"origin": f"http://localhost:{PORT}"},
+    ):
         r = c.post("/web/login", data={"email": "x@example.com"}, headers={**HTML, **headers})
         assert r.status_code == 403, headers
     assert local.lines == []
@@ -516,8 +549,11 @@ def test_the_cookie_does_not_count_on_a_post_from_another_site_nor_on_a_websocke
     c = local.browser()
     assert local.sign_in(c, "chi@example.com").status_code == 303
     (sid,) = simulated_stations(local.plat.meta)
-    r = c.post(f"/web/workspaces/{WS}/stations/{sid}/sessions", data={"episodes": "1"},
-               headers={**HTML, "origin": "https://evil.example"})
+    r = c.post(
+        f"/web/workspaces/{WS}/stations/{sid}/sessions",
+        data={"episodes": "1"},
+        headers={**HTML, "origin": "https://evil.example"},
+    )
     assert r.status_code == 401
     from starlette.websockets import WebSocketDisconnect
 
@@ -531,11 +567,19 @@ def test_a_code_takes_one_try_and_sign_out_revokes(local):
     r = c.post("/web/login", data={"email": "chi@example.com"}, headers=POST)
     ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
     code = local.code_for("chi@example.com")
-    bad = c.post("/web/login/code", data={"challenge": ch, "code": "ZZZZZ-ZZZZZ", "email": "chi@example.com"},
-                 headers=POST, follow_redirects=False)
+    bad = c.post(
+        "/web/login/code",
+        data={"challenge": ch, "code": "ZZZZZ-ZZZZZ", "email": "chi@example.com"},
+        headers=POST,
+        follow_redirects=False,
+    )
     assert bad.status_code == 401 and "set-cookie" not in bad.headers
-    again = c.post("/web/login/code", data={"challenge": ch, "code": code, "email": "chi@example.com"},
-                   headers=POST, follow_redirects=False)
+    again = c.post(
+        "/web/login/code",
+        data={"challenge": ch, "code": code, "email": "chi@example.com"},
+        headers=POST,
+        follow_redirects=False,
+    )
     assert again.status_code == 401  # the right code, but the challenge was used
     assert local.sign_in(c, "chi@example.com").status_code == 303
     token = c.cookies.get("rplat_session")
@@ -563,8 +607,12 @@ def test_web_collect_runs_on_sim6_when_fakes_are_allowed_for_the_home(seeded_hom
     assert local.sign_in(c, "chi@example.com").status_code == 303
     (sid,) = simulated_stations(local.plat.meta)
     before = {s.id for s in local.plat.meta.find(Session)}
-    r = c.post(f"/web/workspaces/{WS}/stations/{sid}/sessions", data={"episodes": "1", "teleop": "sim_leader"},
-               headers=POST, follow_redirects=False)
+    r = c.post(
+        f"/web/workspaces/{WS}/stations/{sid}/sessions",
+        data={"episodes": "1", "teleop": "sim_leader"},
+        headers=POST,
+        follow_redirects=False,
+    )
     assert r.status_code == 303, r.text
     assert len({s.id for s in local.plat.meta.find(Session)} - before) == 1
 
@@ -604,9 +652,23 @@ def test_console_bad_tokens_are_refused(bad):
         login.verify(bad)
 
 
-@pytest.mark.parametrize("email", ["", "nobody", "@example.com", "a@", "a@b@c", "a b@example.com",
-                                   "a@example.com\x1b[2J", "a\n@example.com", "é@example.com", "x" * 320 + "@e.com",
-                                   None, 5])
+@pytest.mark.parametrize(
+    "email",
+    [
+        "",
+        "nobody",
+        "@example.com",
+        "a@",
+        "a@b@c",
+        "a b@example.com",
+        "a@example.com\x1b[2J",
+        "a\n@example.com",
+        "é@example.com",
+        "x" * 320 + "@e.com",
+        None,
+        5,
+    ],
+)
 def test_console_refuses_what_is_not_an_email_before_printing_anything(email):
     login, lines = _console()
     with pytest.raises(ValueError, match="not an email address"):
@@ -735,8 +797,13 @@ access.add_member(tok, "ws_000000000000000a", email=email, roles=["engineer"])
 got = access._memberships(Identity(subject="user:" + email, kind="person", email=email), fresh=True)
 print(json.dumps({"claimed": "ws_000000000000000a" in got, "pid": __import__("os").getpid()}))
 """
-    out = subprocess.run([sys.executable, "-c", child, str(home), email], capture_output=True, text=True,
-                         timeout=120, env={k: v for k, v in __import__("os").environ.items() if k != "RPLAT_TOKEN"})
+    out = subprocess.run(
+        [sys.executable, "-c", child, str(home), email],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={k: v for k, v in __import__("os").environ.items() if k != "RPLAT_TOKEN"},
+    )
     assert out.returncode == 0, out.stderr[-2000:]
     return json.loads(out.stdout.strip().splitlines()[-1])
 
@@ -776,8 +843,9 @@ def test_a_removed_member_signing_in_again_gets_nothing_back(local):
 
     c = local.browser()
     assert local.sign_in(c, "chi@example.com").status_code == 303
-    me = next(m for m in local.plat.meta.find(Member)
-              if m.workspace_id == WS and m.login_subject == "console:chi@example.com")
+    me = next(
+        m for m in local.plat.meta.find(Member) if m.workspace_id == WS and m.login_subject == "console:chi@example.com"
+    )
     owner = next(m for m in local.plat.meta.find(Member) if (m.login_subject or "").startswith("local:"))
     with local.login.owner_token(owner.login_subject) as tok:
         local.app.state.access.remove_member(tok, WS, me.id)
@@ -833,8 +901,16 @@ def test_two_first_sign_ins_at_once_add_one_member(local, monkeypatch):
     monkeypatch.setattr(lw, "simulated_stations", between)
     assert local.sign_in(local.browser(), "chi@example.com").status_code == 303
     assert nested[0].status_code == 303
-    assert len([m for m in local.plat.meta.find(Member)
-                if m.workspace_id == WS and m.login_subject == "console:chi@example.com"]) == 1
+    assert (
+        len(
+            [
+                m
+                for m in local.plat.meta.find(Member)
+                if m.workspace_id == WS and m.login_subject == "console:chi@example.com"
+            ]
+        )
+        == 1
+    )
     assert len(local.plat.meta.find(Event, type="console_first_sign_in")) == 1
     assert _person_roles(local.plat, "chi@example.com")[WS][0] == {"admin", "engineer", "operator"}
 
@@ -894,8 +970,9 @@ def test_the_sign_in_pages_say_the_code_is_in_the_terminal_and_a_mailing_login_s
     r = c.post("/web/login", data={"email": "chi@example.com"}, headers=POST)
     assert "Check the terminal" in r.text and "Check your email" not in r.text and "We sent" not in r.text
     ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
-    r = c.post("/web/login/code", data={"challenge": ch, "code": "WRONG-WRONG", "email": "chi@example.com"},
-               headers=POST)
+    r = c.post(
+        "/web/login/code", data={"challenge": ch, "code": "WRONG-WRONG", "email": "chi@example.com"}, headers=POST
+    )
     assert r.status_code == 401 and "terminal running rplat web" in r.text
     other = site.client()
     page = other.get("/web/login", headers=HTML).text
@@ -911,9 +988,14 @@ def _real_arm_on(meta, station_id):
 
     cur = meta.get(Station, station_id)
     old = meta.get(StationSnapshot, cur.current_snapshot_id)
-    nxt = meta.put(StationSnapshot(workspace_id=WS, station_id=station_id, version=old.version + 1,
-                                   devices=tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm"
-                                                 else d for d in old.devices)))
+    nxt = meta.put(
+        StationSnapshot(
+            workspace_id=WS,
+            station_id=station_id,
+            version=old.version + 1,
+            devices=tuple(d.model_copy(update={"adapter": "real_arm"}) if d.kind == "arm" else d for d in old.devices),
+        )
+    )
     meta.update(Station, station_id, current_snapshot_id=nxt.id)
 
 
@@ -930,8 +1012,9 @@ def test_a_station_made_real_while_the_grant_runs_is_not_granted(local, monkeypa
     class RealArm:  # a registered robot adapter that does not state FAKE: it moves a real arm
         pass
 
-    monkeypatch.setattr(slots, "adapters", lambda slot: {**real_adapters(slot),
-                                                         **({"real_arm": RealArm} if slot == "robot" else {})})
+    monkeypatch.setattr(
+        slots, "adapters", lambda slot: {**real_adapters(slot), **({"real_arm": RealArm} if slot == "robot" else {})}
+    )
 
     def between(meta):  # after the grant has read sim6 as simulated, before it commits
         ids = real_sim(meta)
@@ -962,6 +1045,7 @@ def test_a_station_left_alone_while_the_grant_runs_is_granted(local):
     assert local.sign_in(c, "chi@example.com").status_code == 303
     names, stations = _person_roles(local.plat, "chi@example.com")[WS]
     assert stations["admin"] == stations["operator"] == {sim6}
-    assert local.app.state.access.issue_start_token(c.cookies.get("rplat_session"), WS, sim6,
-                                                    method="station_button").id
+    assert local.app.state.access.issue_start_token(
+        c.cookies.get("rplat_session"), WS, sim6, method="station_button"
+    ).id
     assert not any("changed during the grant" in x for x in local.lines)

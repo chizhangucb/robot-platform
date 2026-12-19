@@ -6,6 +6,7 @@ called failed. Live lane: a Ctrl-C inside a block save dropped a chunk from the 
 file whole. Grok: a failed commit was dropped from pending, so the seal retry wrote no commit and the run indexed it.
 Each test here failed before the fix; the sweep sends a real Ctrl-C at hundreds of points through the writer.
 """
+
 import os
 import signal
 import sys
@@ -55,15 +56,23 @@ def _stations():
 
 
 def collect(p, **kw):
-    args = dict(teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True,
-                threaded=False)
+    args = dict(
+        teleop="sim_leader", episodes=1, episode_s=0.2, workspace_id=WS, allow_fakes=True, sim_time=True, threaded=False
+    )
     return collect_sim_session(p, SimWiring(control_hz=50.0), **{**args, **kw})
 
 
 def _meta(sid=None):
-    return SessionMeta(session_id=sid or new_id("ses"), workspace_id=WS, station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="teleop", planner_adapter="none",
-                       started_at_ns=1_000_000_000)
+    return SessionMeta(
+        session_id=sid or new_id("ses"),
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ab" * 32,
+        mode="teleop",
+        planner_adapter="none",
+        started_at_ns=1_000_000_000,
+    )
 
 
 def _pending_writer(path):
@@ -161,13 +170,21 @@ def test_the_writer_refuses_and_lists_every_data_write_after_the_marker(tmp_path
     w = SessionWriter(tmp_path / "s.mcap", _meta(), clock_ns=lambda: 2_000_000_000)
     w.add_arm("follower", ["a"], 30.0)
     w.mark_whole({"episodes": 0})
-    for write in (lambda: w.event("stop_latch", {}), lambda: w.joint_states("follower", 3, [0.0]),
-                  lambda: w.begin_episode(new_id("ep"), source="sim"), lambda: w.mark_whole({}),
-                  lambda: w.add_camera("cam", 30.0)):
+    for write in (
+        lambda: w.event("stop_latch", {}),
+        lambda: w.joint_states("follower", 3, [0.0]),
+        lambda: w.begin_episode(new_id("ep"), source="sim"),
+        lambda: w.mark_whole({}),
+        lambda: w.add_camera("cam", 30.0),
+    ):
         with pytest.raises(MarkedWhole):
             write()
-    assert w.refused == ["event stop_latch", "/arm/follower/joint_states", "episode_start",
-                         "add_stream /camera/cam/image/compressed"]
+    assert w.refused == [
+        "event stop_latch",
+        "/arm/follower/joint_states",
+        "episode_start",
+        "add_stream /camera/cam/image/compressed",
+    ]
     w.close()
     assert recording_problem(w.path) is None and w.problem is None
 
@@ -336,8 +353,13 @@ def test_a_failure_the_guard_saw_marks_the_writer_too(tmp_path):
 # ---------------------------------------------------------------- the sweep: a real Ctrl-C at many points
 
 
-WATCH = ("rplat/data/session.py", "rplat/adapters/mcap_io.py", "mcap/writer.py", "mcap/records.py",
-         "mcap/data_stream.py")
+WATCH = (
+    "rplat/data/session.py",
+    "rplat/adapters/mcap_io.py",
+    "mcap/writer.py",
+    "mcap/records.py",
+    "mcap/data_stream.py",
+)
 
 
 class _Tracer:
@@ -397,8 +419,15 @@ def _one_run(path, at):
                 put("/arm/follower/joint_states", "joint_states", "follower", t[0], [0.1 * k, 0.2])
                 put("/camera/cam/image/compressed", "image", "cam", t[0], b"\xff\xd8" + bytes(200))
                 put("/arm/follower/action/commanded", "action_commanded", "follower", t[0], [0.1, 0.2])
-                put("/arm/follower/control_step", "control_step", "follower", t[0], k, control_source="human",
-                    takeover_phase="none")
+                put(
+                    "/arm/follower/control_step",
+                    "control_step",
+                    "follower",
+                    t[0],
+                    k,
+                    control_source="human",
+                    takeover_phase="none",
+                )
             put("/session/events", "end_episode", "finished", t_ns=t[0])
             t[0] += 33_000_000
             put("/arm/follower/joint_states", "joint_states", "follower", t[0], [0.0, 0.0])
@@ -441,7 +470,9 @@ def test_a_ctrl_c_anywhere_in_the_writer_never_leaves_an_indexed_file_missing_wr
                     bad.append((at, tr.where, "run refused, catch-up would index", ended.problems))
         except Exception as e:  # noqa: BLE001 - an indexable file that cannot be read back is a bad point too
             bad.append((at, tr.where, f"{type(e).__name__}: {e}"))
-    print(f"sweep: {len(points)} Ctrl-C points ({held} landed inside a held write), {indexable} indexable, "
-          f"{refused} refused, {len(bad)} bad")
+    print(
+        f"sweep: {len(points)} Ctrl-C points ({held} landed inside a held write), {indexable} indexable, "
+        f"{refused} refused, {len(bad)} bad"
+    )
     assert bad == [], bad[:5]
     assert indexable > 0 and held > 0

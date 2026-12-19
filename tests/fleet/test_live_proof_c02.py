@@ -15,6 +15,7 @@ On one fresh home, through the ``rplat`` commands (in process), with real trials
    only ones of worse), and it is restored; the other nine never changed.
 
 The wall time of each rollout is reported with the load average before and after."""
+
 from __future__ import annotations
 
 import json
@@ -70,8 +71,10 @@ def test_c02_live_proof(tmp_path, monkeypatch):
         l0, t0 = load(), time.time()
         r = CliRunner().invoke(build_app(), [str(a) for a in args])
         secs, l1 = time.time() - t0, load()
-        log.append(f"$ rplat {' '.join(str(a) for a in args)}\n{r.output.rstrip()}\n"
-                   f"[exit {r.exit_code}; {secs:.2f} s; load average {l0} before, {l1} after]\n")
+        log.append(
+            f"$ rplat {' '.join(str(a) for a in args)}\n{r.output.rstrip()}\n"
+            f"[exit {r.exit_code}; {secs:.2f} s; load average {l0} before, {l1} after]\n"
+        )
         (out_dir / "commands.log").write_text("\n".join(log))
         assert r.exit_code == code, r.output
         if name:
@@ -83,9 +86,18 @@ def test_c02_live_proof(tmp_path, monkeypatch):
     sessions, seed = [], 0
     while True:
         reset_stations()
-        r = run_sim_session(p, SimWiring(control_hz=RATE), episodes=10 if seed < EXPERT else 1, workspace_id=WS,
-                            allow_fakes=True, sim_time=True, threaded=False, seed=seed, episode_s=12.0,
-                            policy_name="scripted")
+        r = run_sim_session(
+            p,
+            SimWiring(control_hz=RATE),
+            episodes=10 if seed < EXPERT else 1,
+            workspace_id=WS,
+            allow_fakes=True,
+            sim_time=True,
+            threaded=False,
+            seed=seed,
+            episode_s=12.0,
+            policy_name="scripted",
+        )
         assert r.stopped is None
         sessions.append(r.session_id)
         seed += len(r.episodes)
@@ -93,21 +105,38 @@ def test_c02_live_proof(tmp_path, monkeypatch):
             rev = build_revision(p, sessions, name=f"c02-live-{len(sessions)}", steps=STEPS)
             if len(rev.revision.episode_ids) >= EXPERT or seed > EXPERT + 10:
                 break
-    report["expert"] = {"episodes": len(rev.revision.episode_ids), "revision": rev.revision.id,
-                        "s": round(time.time() - t0, 1), "load_before": l0, "load_after": load()}
+    report["expert"] = {
+        "episodes": len(rev.revision.episode_ids),
+        "revision": rev.revision.id,
+        "s": round(time.time() - t0, 1),
+        "load_before": l0,
+        "load_after": load(),
+    }
     with Index(home / "index").locked():
         owner = ensure_local_owner(p.meta)
     a10 = yaml.safe_load(A10_RECIPE.read_text())
-    recipes = {"good": {**a10, "key": "bc-c02-good", "rung": 1},
-               "good2": {**a10, "key": "bc-c02-good2", "rung": 1, "train": {**a10["train"], "seed": 1}},
-               "worse": {**a10, "key": "bc-c02-worse", "rung": 1, "train": {**a10["train"], "steps": 5}}}
+    recipes = {
+        "good": {**a10, "key": "bc-c02-good", "rung": 1},
+        "good2": {**a10, "key": "bc-c02-good2", "rung": 1, "train": {**a10["train"], "seed": 1}},
+        "worse": {**a10, "key": "bc-c02-worse", "rung": 1, "train": {**a10["train"], "steps": 5}},
+    }
     cks = {}
     for name, d in recipes.items():
         f = out_dir / f"{name}.yaml"
         f.write_text(yaml.safe_dump(d))
         cli("recipe", "add", f)
-        r = cli("queue", "run", "--recipe", f, "--revision", rev.revision.id, "--member", owner, "--json",
-                name=f"train_{name}")
+        r = cli(
+            "queue",
+            "run",
+            "--recipe",
+            f,
+            "--revision",
+            rev.revision.id,
+            "--member",
+            owner,
+            "--json",
+            name=f"train_{name}",
+        )
         cks[name] = json.loads(r.stdout)["checkpoint_id"]
         cli("checkpoint", "latency", cks[name], "--calls", "1000")
     report["checkpoints"] = cks
@@ -121,11 +150,19 @@ def test_c02_live_proof(tmp_path, monkeypatch):
 
     # 3. starting points
     for st in sts:
-        promote(p, cks["good"], station=st.name, member_id=owner, workspace_id=WS, wiring=wiring_for(t, st.name),
-                allow_fakes=True)
+        promote(
+            p,
+            cks["good"],
+            station=st.name,
+            member_id=owner,
+            workspace_id=WS,
+            wiring=wiring_for(t, st.name),
+            allow_fakes=True,
+        )
     reset_stations()
-    (home / "improve.yaml").write_text("regression: {metric: success_rate, max_drop: 0.1, pairs: 10, seed: 9000, "
-                                       "episode_s: 12}\n")
+    (home / "improve.yaml").write_text(
+        "regression: {metric: success_rate, max_drop: 0.1, pairs: 10, seed: 9000, episode_s: 12}\n"
+    )
 
     def runs():
         return {s.name: history(p.meta, WS, s.id).runnable(s.name)[0] for s in sts}
@@ -138,10 +175,17 @@ def test_c02_live_proof(tmp_path, monkeypatch):
     good = json.loads(r.stdout)
     cli("rollout", "status", good["rollout_id"])
     assert good["status"] == "done" and set(runs().values()) == {cks["good2"]}
-    report["rollout_good"] = {"rollout_id": good["rollout_id"], "status": good["status"], "timing": good["timing"],
-                              "stations": [(s["station"], s["state"], s["runs"], s["p_baseline"], s["p_candidate"],
-                                            s["drop"], s["comparison_id"]) for g in good["stages"] for s in g],
-                              "ran_good2": ran(cks["good2"])}
+    report["rollout_good"] = {
+        "rollout_id": good["rollout_id"],
+        "status": good["status"],
+        "timing": good["timing"],
+        "stations": [
+            (s["station"], s["state"], s["runs"], s["p_baseline"], s["p_candidate"], s["drop"], s["comparison_id"])
+            for g in good["stages"]
+            for s in g
+        ],
+        "ran_good2": ran(cks["good2"]),
+    }
 
     # 5. a regressing checkpoint: only the canary ran it, and it is restored
     before = {s.name: [x.id for x in history(p.meta, WS, s.id).rows] for s in sts}
@@ -156,12 +200,26 @@ def test_c02_live_proof(tmp_path, monkeypatch):
     assert set(runs().values()) == {cks["good2"]}
     after = {s.name: [x.id for x in history(p.meta, WS, s.id).rows] for s in sts}
     assert all(after[n] == before[n] for n in after if n != canary["station"])
-    report["rollout_worse"] = {"rollout_id": bad["rollout_id"], "status": bad["status"], "timing": bad["timing"],
-                               "canary": {k: canary[k] for k in ("station", "state", "runs", "p_baseline",
-                                                                 "p_candidate", "drop", "comparison_id",
-                                                                 "check_event_id")},
-                               "ran_worse": ran(cks["worse"]),
-                               "others_unchanged": sorted(n for n in after if n != canary["station"])}
+    report["rollout_worse"] = {
+        "rollout_id": bad["rollout_id"],
+        "status": bad["status"],
+        "timing": bad["timing"],
+        "canary": {
+            k: canary[k]
+            for k in (
+                "station",
+                "state",
+                "runs",
+                "p_baseline",
+                "p_candidate",
+                "drop",
+                "comparison_id",
+                "check_event_id",
+            )
+        },
+        "ran_worse": ran(cks["worse"]),
+        "others_unchanged": sorted(n for n in after if n != canary["station"]),
+    }
     report["host_load_at_end"] = load()
     (out_dir / "report.json").write_text(json.dumps(report, indent=2, default=str))
     (out_dir / "commands.log").write_text("\n".join(log))

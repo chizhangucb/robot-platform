@@ -4,6 +4,7 @@ Only ``rplat.adapters`` (the adapters themselves), ``rplat.store`` (the quota la
 wraps what it builds) may construct a blob adapter or ask the registry for one. Everything else gets its blobs
 from ``Platform.blob``. Tests may build adapters directly.
 """
+
 import ast
 from pathlib import Path
 
@@ -40,8 +41,9 @@ def test_nothing_outside_the_quota_layer_builds_a_blob_store():
 
 
 def test_the_rule_catches_a_direct_build(tmp_path):
-    (tmp_path / "bad.py").write_text("from x import S3BlobStore\nS3BlobStore(bucket='b')\n"
-                                     "from rplat.slots import create\ncreate('blob', 's3')\n")
+    (tmp_path / "bad.py").write_text(
+        "from x import S3BlobStore\nS3BlobStore(bucket='b')\nfrom rplat.slots import create\ncreate('blob', 's3')\n"
+    )
     (tmp_path / "ok.py").write_text("def f(platform):\n    return platform.blob\n")
     got = findings(tmp_path)
     assert len(got) == 2 and all("bad.py" in g for g in got)

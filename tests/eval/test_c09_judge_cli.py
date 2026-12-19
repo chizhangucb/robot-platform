@@ -1,4 +1,5 @@
 """`rplat judge validate`, `rplat judge list`, and `rplat eval compare` refusing a judge that does not count."""
+
 from __future__ import annotations
 
 import json
@@ -53,12 +54,15 @@ def test_not_validated_exits_1_with_the_reason(plat):
     assert r.exit_code == 1 and "NOT VALIDATED" in r.output and "lower end" in r.output
 
 
-@pytest.mark.parametrize("args,want", [
-    (["nope", "--against", "sim_truth"], "no judge adapter 'nope'"),
-    (["rule", "--against", "nope"], "no judge adapter 'nope'"),
-    (["jdg_0000000000000000", "--against", "sim_truth"], "no judge jdg_0000000000000000"),
-    (["fake", "--against", "sim_truth"], "is a fake"),
-])
+@pytest.mark.parametrize(
+    "args,want",
+    [
+        (["nope", "--against", "sim_truth"], "no judge adapter 'nope'"),
+        (["rule", "--against", "nope"], "no judge adapter 'nope'"),
+        (["jdg_0000000000000000", "--against", "sim_truth"], "no judge jdg_0000000000000000"),
+        (["fake", "--against", "sim_truth"], "is a fake"),
+    ],
+)
 def test_unknown_judges_and_fakes_exit_2(plat, args, want):
     sid, _ = write_session(plat, MIXED)
     r = cli("judge", "validate", *args, "--session", sid)
@@ -79,14 +83,33 @@ def test_a_reference_that_is_not_a_reference_is_refused(plat):
 
 def plan_with_trials(plat, judge_id, ep_ids):
     a, b = new_id("ck"), new_id("ck")
-    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1,
-                                    station_id=new_id("sta"), initial_conditions=[InitialCondition(seed=i)
-                                                                                  for i in range(len(ep_ids) // 2)],
-                                    checkpoint_ids=[a, b], judge_id=judge_id))
-    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                                  station_id=s.station_id, initial_condition=s.initial_condition,
-                                  success=s.contender == b, judge_id=judge_id, episode_id=ep_ids[s.index]))
-              for s in plan.trials]
+    plan = plat.meta.put(
+        build_plan(
+            workspace_id=WS,
+            task_id=new_id("task"),
+            task_version=1,
+            station_id=new_id("sta"),
+            initial_conditions=[InitialCondition(seed=i) for i in range(len(ep_ids) // 2)],
+            checkpoint_ids=[a, b],
+            judge_id=judge_id,
+        )
+    )
+    trials = [
+        plat.meta.put(
+            Trial(
+                workspace_id=WS,
+                plan_id=plan.id,
+                index=s.index,
+                checkpoint_id=s.checkpoint_id,
+                station_id=s.station_id,
+                initial_condition=s.initial_condition,
+                success=s.contender == b,
+                judge_id=judge_id,
+                episode_id=ep_ids[s.index],
+            )
+        )
+        for s in plan.trials
+    ]
     record_verdicts(plat, Index(plat.home / "index"), judge_id, trials)  # the judge's verdicts, in the index
     return plan, a, b
 

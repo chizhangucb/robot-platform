@@ -1,5 +1,6 @@
 """The API's access checks, by walking the real route table: no login is 401, every route checks role and
 workspace, and a route that declares no check stops the app from starting."""
+
 import re
 
 import pytest
@@ -39,8 +40,15 @@ def _routes(app):
 
 
 def _fill(path, workspace_id="ws_0000000000000000"):
-    return re.sub(r"\{(\w+)\}", lambda m: workspace_id if m.group(1) == "workspace_id" else {
-        "member_id": "mem_0000000000000000", "role": "operator"}.get(m.group(1), "x"), path)
+    return re.sub(
+        r"\{(\w+)\}",
+        lambda m: (
+            workspace_id
+            if m.group(1) == "workspace_id"
+            else {"member_id": "mem_0000000000000000", "role": "operator"}.get(m.group(1), "x")
+        ),
+        path,
+    )
 
 
 def _h(token):
@@ -56,14 +64,20 @@ PUBLIC = {"/health", "/web/login", "/web/login/code", "/web/login/link", "/web/l
 def test_the_public_routes_are_exactly_these(app):
     found = {r.path for r in _routes(app) if not r.perms}
     assert found == PUBLIC
-    assert {path for _, router, public in appmod.discover_routes() if public
-            for path in (x.path for x in router.routes)} == PUBLIC
+    assert {
+        path for _, router, public in appmod.discover_routes() if public for path in (x.path for x in router.routes)
+    } == PUBLIC
 
 
 def test_the_route_table_has_the_a13_routes(app):
     paths = {r.path for r in _routes(app)}
-    assert {"/health", "/me", "/workspaces/{workspace_id}", "/workspaces/{workspace_id}/members",
-            "/workspaces/{workspace_id}/agents"} <= paths
+    assert {
+        "/health",
+        "/me",
+        "/workspaces/{workspace_id}",
+        "/workspaces/{workspace_id}/members",
+        "/workspaces/{workspace_id}/agents",
+    } <= paths
 
 
 def test_every_route_except_health_is_401_without_login(client, app):
@@ -147,14 +161,20 @@ def test_me_makes_a_home_and_shows_only_your_workspaces(client, people, sign_in)
 def test_admin_adds_a_member_and_access_appears_only_after(client, people):
     alice, bob, ws = people["alice"], people["bob"], people["ws"]
     assert client.get(f"/workspaces/{ws}", headers=_h(bob)).status_code == 404
-    r = client.post(f"/workspaces/{ws}/members", headers=_h(alice),
-                    json={"email": "bob@example.com", "roles": ["operator"], "station_ids": [people["s1"]]})
+    r = client.post(
+        f"/workspaces/{ws}/members",
+        headers=_h(alice),
+        json={"email": "bob@example.com", "roles": ["operator"], "station_ids": [people["s1"]]},
+    )
     assert r.status_code == 201, r.text
     mid = r.json()["member_id"]
     assert r.json()["stations"] == {"operator": [people["s1"]]}
     assert client.get(f"/workspaces/{ws}", headers=_h(bob)).status_code == 200
-    r = client.put(f"/workspaces/{ws}/members/{mid}/roles/operator/stations", headers=_h(alice),
-                   json={"station_ids": [people["s2"]]})
+    r = client.put(
+        f"/workspaces/{ws}/members/{mid}/roles/operator/stations",
+        headers=_h(alice),
+        json={"station_ids": [people["s2"]]},
+    )
     assert r.status_code == 200 and r.json()["stations"] == {"operator": [people["s2"]]}
     r = client.post(f"/workspaces/{ws}/members/{mid}/roles", headers=_h(alice), json={"role": "engineer"})
     assert r.status_code == 200 and r.json()["roles"] == ["engineer", "operator"]
@@ -165,28 +185,50 @@ def test_admin_adds_a_member_and_access_appears_only_after(client, people):
 
 def test_bad_input_is_422_and_unknown_member_404(client, people):
     alice, ws = people["alice"], people["ws"]
-    assert client.post(f"/workspaces/{ws}/members", headers=_h(alice),
-                       json={"email": "x@example.com", "roles": ["owner"]}).status_code == 422
-    assert client.post(f"/workspaces/{ws}/members", headers=_h(alice),
-                       json={"email": "x@example.com", "roles": ["operator"],
-                             "station_ids": ["sta_0000000000000000"]}).status_code == 404
+    assert (
+        client.post(
+            f"/workspaces/{ws}/members", headers=_h(alice), json={"email": "x@example.com", "roles": ["owner"]}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"/workspaces/{ws}/members",
+            headers=_h(alice),
+            json={"email": "x@example.com", "roles": ["operator"], "station_ids": ["sta_0000000000000000"]},
+        ).status_code
+        == 404
+    )
     assert client.delete(f"/workspaces/{ws}/members/mem_0000000000000000", headers=_h(alice)).status_code == 404
-    assert client.put(f"/workspaces/{ws}/members/x/roles/engineer/stations", headers=_h(alice),
-                      json={"station_ids": []}).status_code == 422
+    assert (
+        client.put(
+            f"/workspaces/{ws}/members/x/roles/engineer/stations", headers=_h(alice), json={"station_ids": []}
+        ).status_code
+        == 422
+    )
 
 
 def test_an_agent_key_over_http_has_only_its_roles_reach(client, people):
     alice, ws = people["alice"], people["ws"]
-    r = client.post(f"/workspaces/{ws}/agents", headers=_h(alice), json={"display_name": "runner",
-                                                                         "roles": ["operator"]})
+    r = client.post(
+        f"/workspaces/{ws}/agents", headers=_h(alice), json={"display_name": "runner", "roles": ["operator"]}
+    )
     assert r.status_code == 201
     key = r.json()["key"]
     assert client.get(f"/workspaces/{ws}", headers=_h(key)).status_code == 200
     assert client.get(f"/workspaces/{ws}/members", headers=_h(key)).status_code == 403
-    assert client.post(f"/workspaces/{ws}/members", headers=_h(key),
-                       json={"email": "x@example.com", "roles": ["admin"]}).status_code == 403
-    assert client.post(f"/workspaces/{ws}/agents", headers=_h(key),
-                       json={"display_name": "child", "roles": ["admin"]}).status_code == 403
+    assert (
+        client.post(
+            f"/workspaces/{ws}/members", headers=_h(key), json={"email": "x@example.com", "roles": ["admin"]}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            f"/workspaces/{ws}/agents", headers=_h(key), json={"display_name": "child", "roles": ["admin"]}
+        ).status_code
+        == 403
+    )
     assert client.get(f"/workspaces/{people['bob_ws']}", headers=_h(key)).status_code == 404
     me = client.get("/me", headers=_h(key)).json()
     assert me["kind"] == "agent" and [w["workspace_id"] for w in me["workspaces"]] == [ws]
@@ -246,6 +288,7 @@ def test_unknown_permissions_are_refused_when_declared():
 
 def test_websocket_routes_check_role_and_workspace(monkeypatch, plat, login, people, access):
     from fastapi import WebSocket
+
     r = APIRouter()
 
     @r.websocket("/workspaces/{workspace_id}/live")

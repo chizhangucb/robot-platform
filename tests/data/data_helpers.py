@@ -1,4 +1,5 @@
 """Shared builders for the raw session tests."""
+
 from __future__ import annotations
 
 import io
@@ -32,8 +33,15 @@ class Clock:
 
 
 def new_meta(**kw) -> SessionMeta:
-    d = dict(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-             snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", planner_adapter="none")
+    d = dict(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ab" * 32,
+        mode="sim",
+        planner_adapter="none",
+    )
     d.update(kw)
     return SessionMeta(**d)
 
@@ -42,9 +50,19 @@ def jpeg(tag: int) -> bytes:
     return b"\xff\xd8" + bytes([tag % 256]) * 20 + b"\xff\xd9"
 
 
-def record_episode(w: SessionWriter, clock: Clock, *, role: str = "follower", cams=("cam_top",), steps: int = 10,
-                   step0: int = 0, ep_id: str | None = None, finish: bool = True, task_id: str | None = None,
-                   **start) -> tuple[str, int]:
+def record_episode(
+    w: SessionWriter,
+    clock: Clock,
+    *,
+    role: str = "follower",
+    cams=("cam_top",),
+    steps: int = 10,
+    step0: int = 0,
+    ep_id: str | None = None,
+    finish: bool = True,
+    task_id: str | None = None,
+    **start,
+) -> tuple[str, int]:
     """One episode of ``steps`` control steps at 30 Hz. Returns the episode id and the next step index. With
     ``finish`` it ends the episode and delivers one sample per sensor stream captured after the end."""
     ep = ep_id or new_id("ep")
@@ -57,8 +75,9 @@ def record_episode(w: SessionWriter, clock: Clock, *, role: str = "follower", ca
             w.image(c, t, jpeg(step0 + i))
         w.action_commanded(role, t, [0.02 * (step0 + i)] * len(JOINTS))
         w.action_applied(role, t + 1000, [0.015 * (step0 + i)] * len(JOINTS))
-        w.control_step(role, t, step0 + i, control_source="human", takeover_phase="autonomous",
-                       applied_time_ns=t + 1000)
+        w.control_step(
+            role, t, step0 + i, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000
+        )
     if finish:
         w.end_episode(t_ns=clock.t)
         t = clock.tick(STEP)
@@ -68,8 +87,9 @@ def record_episode(w: SessionWriter, clock: Clock, *, role: str = "follower", ca
     return ep, step0 + steps
 
 
-def new_writer(path: Path, clock: Clock | None = None, *, cams=("cam_top",), meta: SessionMeta | None = None,
-               **kw) -> tuple[SessionWriter, Clock]:
+def new_writer(
+    path: Path, clock: Clock | None = None, *, cams=("cam_top",), meta: SessionMeta | None = None, **kw
+) -> tuple[SessionWriter, Clock]:
     clock = clock or Clock()
     w = SessionWriter(path, meta or new_meta(started_at_ns=clock.t), clock_ns=clock, **kw)
     w.add_arm("follower", JOINTS, 30.0)

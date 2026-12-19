@@ -1,4 +1,5 @@
 """`rplat data revise`, `lineage`, `add` and `audit`: exit codes, what they print, what they log."""
+
 import json
 import re
 
@@ -32,10 +33,19 @@ def made(tmp_path, home):
     ws = new_id("ws")
     made_ = [record_session(tmp_path / f"a{k}.mcap", [EpSpec() for _ in range(2)], ws=ws) for k in range(4)]
     ids = made_[0][1]  # the first session is the held-out one; the rest split by session
-    recipe = {"name": "cli-rev", "task": new_id("task"), "sessions": [str(p) for p, _ in made_],
-              "held_out": {"episodes": ids[:1]},
-              "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.34}}, {"step": "stats"}]}
+    recipe = {
+        "name": "cli-rev",
+        "task": new_id("task"),
+        "sessions": [str(p) for p, _ in made_],
+        "held_out": {"episodes": ids[:1]},
+        "steps": [
+            {"step": "integrity"},
+            {"step": "trim_idle"},
+            {"step": "curate"},
+            {"step": "split", "params": {"eval_fraction": 0.34}},
+            {"step": "stats"},
+        ],
+    }
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     return f, ids, recipe
@@ -104,10 +114,20 @@ def test_audit_passes_a_clean_revision_and_names_a_finding_otherwise(made, tmp_p
 
 def test_a_bad_recipe_exits_2_and_names_the_problem(tmp_path):
     f = tmp_path / "r.yaml"
-    f.write_text(yaml.safe_dump({"name": "x", "task": new_id("task"), "sessions": ["a.mcap"],
-                                 "steps": [{"step": "trim_idle", "params": {"sessions": {}}}]}))
+    f.write_text(
+        yaml.safe_dump(
+            {
+                "name": "x",
+                "task": new_id("task"),
+                "sessions": ["a.mcap"],
+                "steps": [{"step": "trim_idle", "params": {"sessions": {}}}],
+            }
+        )
+    )
     code, out = run("data", "revise", "--recipe", str(f))
     assert code == 2 and "runner supplies" in out
-    f.write_text(yaml.safe_dump({"name": "x", "task": new_id("task"), "sessions": ["a.mcap"], "steps": [{"step": "nope"}]}))
+    f.write_text(
+        yaml.safe_dump({"name": "x", "task": new_id("task"), "sessions": ["a.mcap"], "steps": [{"step": "nope"}]})
+    )
     code, out = run("data", "revise", "--recipe", str(f))
     assert code == 2 and "no pipeline step" in out

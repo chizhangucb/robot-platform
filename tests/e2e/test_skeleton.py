@@ -11,6 +11,7 @@ lists the last sequence per topic as the writer will.
 
     uv run pytest tests/e2e/test_skeleton.py -s    # prints the session id, both episode ids and their outcomes
 """
+
 from __future__ import annotations
 
 import time
@@ -185,61 +186,159 @@ def run_skeleton(tmp_path) -> Run:
     robot.connect()
     eq = robot.equipment()
     limits = SafetyLimits.from_equipment(eq, watchdog_s=0.5, max_step=0.1, max_speed=SAFE_SPEED)
-    devices = [DeviceBinding(role=d["role"], kind=d["kind"], adapter=d["adapter"], serial=d["serial"],
-                             joint_names=d["joint_names"], command_space=d["command_space"]) for d in robot.devices()]
+    devices = [
+        DeviceBinding(
+            role=d["role"],
+            kind=d["kind"],
+            adapter=d["adapter"],
+            serial=d["serial"],
+            joint_names=d["joint_names"],
+            command_space=d["command_space"],
+        )
+        for d in robot.devices()
+    ]
     station = Station(**w, name="kinematic 1", site_id=site.id)
-    snapshot = put(StationSnapshot(
-        **w, station_id=station.id, version=1, devices=devices, control_hz=HZ,
-        safety_profile={"joint_order": list(limits.joint_order), "lo": list(limits.lo), "hi": list(limits.hi),
-                        "max_step": list(limits.max_step), "max_speed": list(limits.max_speed),
-                        "watchdog_s": limits.watchdog_s}))
+    snapshot = put(
+        StationSnapshot(
+            **w,
+            station_id=station.id,
+            version=1,
+            devices=devices,
+            control_hz=HZ,
+            safety_profile={
+                "joint_order": list(limits.joint_order),
+                "lo": list(limits.lo),
+                "hi": list(limits.hi),
+                "max_step": list(limits.max_step),
+                "max_speed": list(limits.max_speed),
+                "watchdog_s": limits.watchdog_s,
+            },
+        )
+    )
     station = put(station.model_copy(update={"current_snapshot_id": snapshot.id, "status": "improving"}))
-    judge = put(Judge(**w, name="sim goal reached", kind="ground_truth", adapter="simulator:kinematic",
-                      validated=True, validation_evidence="the simulator's own success signal is the definition"))
-    task = put(Task(**w, key="reach_goal", name="reach the goal pose", success_criteria="every joint within 0.02 rad "
-                    "of the goal", judge_id=judge.id))
+    judge = put(
+        Judge(
+            **w,
+            name="sim goal reached",
+            kind="ground_truth",
+            adapter="simulator:kinematic",
+            validated=True,
+            validation_evidence="the simulator's own success signal is the definition",
+        )
+    )
+    task = put(
+        Task(
+            **w,
+            key="reach_goal",
+            name="reach the goal pose",
+            success_criteria="every joint within 0.02 rad of the goal",
+            judge_id=judge.id,
+        )
+    )
 
     # ---- the policy and its checkpoint: execution settings stated, verified at load
-    policy = slots.create("policy", "scripted", arm=ARM, joints=JOINTS, waypoints=[GOAL], speed=POLICY_SPEED,
-                          horizon=HORIZON, dt=DT)
+    policy = slots.create(
+        "policy", "scripted", arm=ARM, joints=JOINTS, waypoints=[GOAL], speed=POLICY_SPEED, horizon=HORIZON, dt=DT
+    )
     spec, obs_spec = policy.action_spec(), policy.observation_spec()
-    execution = ExecutionSettings(action_spec=spec, action_spec_sha256=spec.sha256(), observation_spec=obs_spec,
-                                  horizon=HORIZON, steps_per_call=STEPS_PER_CALL, dt=DT, norm_stats_id=None,
-                                  key_map={p.key: p.key for p in obs_spec})
+    execution = ExecutionSettings(
+        action_spec=spec,
+        action_spec_sha256=spec.sha256(),
+        observation_spec=obs_spec,
+        horizon=HORIZON,
+        steps_per_call=STEPS_PER_CALL,
+        dt=DT,
+        norm_stats_id=None,
+        key_map={p.key: p.key for p in obs_spec},
+    )
     ck = put(Checkpoint(**w, task_id=task.id, policy_adapter="scripted", execution=execution))
     ics = [InitialCondition(arm_start={ARM: s}, seed=i) for i, s in enumerate(STARTS)]
-    plan = put(TrialPlan(**w, task_id=task.id, task_version=task.version, checkpoint_ids=[ck.id], judge_id=judge.id,
-                         trials=[{"index": i, "checkpoint_id": ck.id, "station_id": station.id, "pair": i,
-                                  "initial_condition": ic} for i, ic in enumerate(ics)]))
+    plan = put(
+        TrialPlan(
+            **w,
+            task_id=task.id,
+            task_version=task.version,
+            checkpoint_ids=[ck.id],
+            judge_id=judge.id,
+            trials=[
+                {"index": i, "checkpoint_id": ck.id, "station_id": station.id, "pair": i, "initial_condition": ic}
+                for i, ic in enumerate(ics)
+            ],
+        )
+    )
 
     # ---- the session
     offset_ns = time.time_ns() - clock()  # station clock = monotonic + an epoch offset measured at session start
     now = lambda: clock() + offset_ns  # noqa: E731
-    session = put(Session(**w, station_id=station.id, snapshot_id=snapshot.id, snapshot_digest=snapshot.digest,
-                          mode="trial", operator_id=operator.id, format_version="1", rplat_version=rplat.__version__,
-                          planner_adapter="none", started_at_ns=now()))
+    session = put(
+        Session(
+            **w,
+            station_id=station.id,
+            snapshot_id=snapshot.id,
+            snapshot_digest=snapshot.digest,
+            mode="trial",
+            operator_id=operator.id,
+            format_version="1",
+            rplat_version=rplat.__version__,
+            planner_adapter="none",
+            started_at_ns=now(),
+        )
+    )
     topics = Topics()
     events: list[Event] = []
 
     def event(type_: str, kind: str, data: dict[str, Any], episode_id: str | None = None) -> Event:
         t = now()
-        ev = put(Event(**w, type=type_, station_id=station.id, session_id=session.id, episode_id=episode_id,
-                       topic=TOPIC[kind], sequence=topics.emit(kind, t), log_time_ns=t, data=data))
+        ev = put(
+            Event(
+                **w,
+                type=type_,
+                station_id=station.id,
+                session_id=session.id,
+                episode_id=episode_id,
+                topic=TOPIC[kind],
+                sequence=topics.emit(kind, t),
+                log_time_ns=t,
+                data=data,
+            )
+        )
         events.append(ev)
         return ev
 
     event("clock_sync", "events", {"offset_ns": offset_ns})
-    if (policy.action_spec().sha256(), tuple(policy.observation_spec())) != (execution.action_spec_sha256,
-                                                                              execution.observation_spec):
+    if (policy.action_spec().sha256(), tuple(policy.observation_spec())) != (
+        execution.action_spec_sha256,
+        execution.observation_spec,
+    ):
         raise RuntimeError("the policy does not match its checkpoint's execution settings: it does not start")
     policy.load(None)
-    load = event("policy_load", "events", {
-        "checkpoint_id": ck.id, "norm_stats_id": execution.norm_stats_id,
-        "inference_config": {"steps_per_call": STEPS_PER_CALL}, "action_spec": spec.canonical_json(),
-        "action_spec_sha256": spec.sha256()})
-    session = put(session.model_copy(update={"policy_loads": [PolicyLoad(
-        checkpoint_id=ck.id, norm_stats_id=execution.norm_stats_id, inference_config=load.data["inference_config"],
-        action_spec=spec, action_spec_sha256=spec.sha256(), log_time_ns=load.log_time_ns)]}))
+    load = event(
+        "policy_load",
+        "events",
+        {
+            "checkpoint_id": ck.id,
+            "norm_stats_id": execution.norm_stats_id,
+            "inference_config": {"steps_per_call": STEPS_PER_CALL},
+            "action_spec": spec.canonical_json(),
+            "action_spec_sha256": spec.sha256(),
+        },
+    )
+    session = put(
+        session.model_copy(
+            update={
+                "policy_loads": [
+                    PolicyLoad(
+                        checkpoint_id=ck.id,
+                        norm_stats_id=execution.norm_stats_id,
+                        inference_config=load.data["inference_config"],
+                        action_spec=spec,
+                        action_spec_sha256=spec.sha256(),
+                        log_time_ns=load.log_time_ns,
+                    )
+                ]
+            }
+        )
+    )
 
     arm_idx = [i for i, n in enumerate(eq.joint_order) if n.split("/", 1)[0] == ARM]
     cols = arm_columns(spec.names, eq.joint_order)
@@ -255,10 +354,22 @@ def run_skeleton(tmp_path) -> Run:
             ep_id = new_id("ep")
             policy.reset()  # policy state never crosses an episode
             s0.scene_reset(spec_t.initial_condition)
-            start = event("episode_start", "events", {
-                "episode_id": ep_id, "task_id": task.id, "task_version": task.version, "trial_plan_id": plan.id,
-                "trial_index": spec_t.index, "checkpoint_id": ck.id, "planner_config_id": None, "source": "sim",
-                "initial_condition": spec_t.initial_condition.model_dump(mode="json")}, episode_id=ep_id)
+            start = event(
+                "episode_start",
+                "events",
+                {
+                    "episode_id": ep_id,
+                    "task_id": task.id,
+                    "task_version": task.version,
+                    "trial_plan_id": plan.id,
+                    "trial_index": spec_t.index,
+                    "checkpoint_id": ck.id,
+                    "planner_config_id": None,
+                    "source": "sim",
+                    "initial_condition": spec_t.initial_condition.model_dump(mode="json"),
+                },
+                episode_id=ep_id,
+            )
             chunk, call, offset, n = None, None, 0, 0
             while n < MAX_STEPS:
                 clock.tick(DT)
@@ -272,11 +383,23 @@ def run_skeleton(tmp_path) -> Run:
                     if list(chunk.names) != spec.names or chunk.dt != DT or chunk.horizon != HORIZON:
                         raise RuntimeError("the chunk does not match the checkpoint's execution settings")
                     t_resp = now()
-                    call = put(PolicyCall(**w, session_id=session.id, episode_id=ep_id, checkpoint_id=ck.id,
-                                          action_spec_sha256=spec.sha256(), horizon=chunk.horizon, dt=chunk.dt,
-                                          request_time_ns=t_req, response_time_ns=t_resp, obs_capture_time_ns=t_obs,
-                                          observations=[ObservationRef(topic=TOPIC["joint_states"],
-                                                                       log_time_ns=t_obs, sequence=js_seq)]))
+                    call = put(
+                        PolicyCall(
+                            **w,
+                            session_id=session.id,
+                            episode_id=ep_id,
+                            checkpoint_id=ck.id,
+                            action_spec_sha256=spec.sha256(),
+                            horizon=chunk.horizon,
+                            dt=chunk.dt,
+                            request_time_ns=t_req,
+                            response_time_ns=t_resp,
+                            obs_capture_time_ns=t_obs,
+                            observations=[
+                                ObservationRef(topic=TOPIC["joint_states"], log_time_ns=t_obs, sequence=js_seq)
+                            ],
+                        )
+                    )
                     calls.append(call)
                     topics.emit("chunk", t_resp)
                     offset = 0
@@ -285,12 +408,26 @@ def run_skeleton(tmp_path) -> Run:
                 t_applied = step.t_ns + offset_ns
                 topics.emit("action_commanded", t_cmd)
                 topics.emit("action_applied", t_applied)
-                frames.append(Frame(
-                    **w, session_id=session.id, episode_id=ep_id, arm=ARM, step=step_index,
-                    sequence=topics.emit("control_step", t_cmd), log_time_ns=t_cmd, publish_time_ns=t_cmd,
-                    applied_time_ns=t_applied, commanded=step.commanded[arm_idx].tolist(),
-                    applied=step.applied[arm_idx].tolist(), control_source="policy", takeover_phase="autonomous",
-                    policy_call_id=call.id, chunk_offset=offset, flags=["clamped"] if step.clamped else []))
+                frames.append(
+                    Frame(
+                        **w,
+                        session_id=session.id,
+                        episode_id=ep_id,
+                        arm=ARM,
+                        step=step_index,
+                        sequence=topics.emit("control_step", t_cmd),
+                        log_time_ns=t_cmd,
+                        publish_time_ns=t_cmd,
+                        applied_time_ns=t_applied,
+                        commanded=step.commanded[arm_idx].tolist(),
+                        applied=step.applied[arm_idx].tolist(),
+                        control_source="policy",
+                        takeover_phase="autonomous",
+                        policy_call_id=call.id,
+                        chunk_offset=offset,
+                        flags=["clamped"] if step.clamped else [],
+                    )
+                )
                 step_index += 1
                 offset += 1
                 n += 1
@@ -299,34 +436,100 @@ def run_skeleton(tmp_path) -> Run:
             end = event("episode_end", "events", {"episode_id": ep_id, "reason": "finished"}, episode_id=ep_id)
             clock.tick(DT)  # every sensor stream delivers a sample captured after the end, then the commit
             topics.emit("joint_states", round(robot.observe().t * 1e9) + offset_ns)
-            event("episode_commit", "commits", {
-                "episode_id": ep_id, "start_log_time_ns": start.log_time_ns, "end_log_time_ns": end.log_time_ns,
-                "last_sequence": topics.last_sequence(), "late_streams": []}, episode_id=ep_id)
+            event(
+                "episode_commit",
+                "commits",
+                {
+                    "episode_id": ep_id,
+                    "start_log_time_ns": start.log_time_ns,
+                    "end_log_time_ns": end.log_time_ns,
+                    "last_sequence": topics.last_sequence(),
+                    "late_streams": [],
+                },
+                episode_id=ep_id,
+            )
             success = bool(robot.task_success())  # the judge: sim ground truth
-            ep = put(Episode(
-                **w, id=ep_id, session_id=session.id, station_id=station.id, index=spec_t.index, task_id=task.id,
-                task_version=task.version, trial_plan_id=plan.id, trial_index=spec_t.index, checkpoint_id=ck.id,
-                source="sim", initial_condition=spec_t.initial_condition, start_time_ns=start.log_time_ns,
-                end_time_ns=end.log_time_ns, end_reason="finished", arms=[ARM], num_frames=n,
-                outcome="success" if success else "failure", judge_id=judge.id))
+            ep = put(
+                Episode(
+                    **w,
+                    id=ep_id,
+                    session_id=session.id,
+                    station_id=station.id,
+                    index=spec_t.index,
+                    task_id=task.id,
+                    task_version=task.version,
+                    trial_plan_id=plan.id,
+                    trial_index=spec_t.index,
+                    checkpoint_id=ck.id,
+                    source="sim",
+                    initial_condition=spec_t.initial_condition,
+                    start_time_ns=start.log_time_ns,
+                    end_time_ns=end.log_time_ns,
+                    end_reason="finished",
+                    arms=[ARM],
+                    num_frames=n,
+                    outcome="success" if success else "failure",
+                    judge_id=judge.id,
+                )
+            )
             episodes.append(ep)
-            trials.append(put(Trial(
-                **w, plan_id=plan.id, index=spec_t.index, checkpoint_id=ck.id, station_id=station.id,
-                episode_id=ep.id, initial_condition=spec_t.initial_condition, success=success, judge_id=judge.id,
-                cycle_time_s=(ep.end_time_ns - ep.start_time_ns) / 1e9)))
+            trials.append(
+                put(
+                    Trial(
+                        **w,
+                        plan_id=plan.id,
+                        index=spec_t.index,
+                        checkpoint_id=ck.id,
+                        station_id=station.id,
+                        episode_id=ep.id,
+                        initial_condition=spec_t.initial_condition,
+                        success=success,
+                        judge_id=judge.id,
+                        cycle_time_s=(ep.end_time_ns - ep.start_time_ns) / 1e9,
+                    )
+                )
+            )
 
     session = store.update(Session, session.id, ended_at_ns=now())
     written.append(session)
     streams = []
     for kind, topic in TOPIC.items():
         arm_topic = topic.startswith("/arm/")
-        streams.append(put(Stream(**w, session_id=session.id, topic=topic, schema_name=SCHEMA[kind], kind=kind,
-                                  role=ARM if arm_topic else None, names=JOINTS if arm_topic else (),
-                                  nominal_hz=HZ if arm_topic else None, message_count=topics.seq[topic],
-                                  first_log_time_ns=topics.first[topic], last_log_time_ns=topics.last[topic])))
-    return Run(store=store, ws=ws, session=session, snapshot=snapshot, checkpoint=ck, plan=plan, limits=limits,
-               episodes=episodes, trials=trials, frames=frames, calls=calls, events=events, streams=streams,
-               written=written, elapsed_s=time.perf_counter() - t_wall, robot=robot)
+        streams.append(
+            put(
+                Stream(
+                    **w,
+                    session_id=session.id,
+                    topic=topic,
+                    schema_name=SCHEMA[kind],
+                    kind=kind,
+                    role=ARM if arm_topic else None,
+                    names=JOINTS if arm_topic else (),
+                    nominal_hz=HZ if arm_topic else None,
+                    message_count=topics.seq[topic],
+                    first_log_time_ns=topics.first[topic],
+                    last_log_time_ns=topics.last[topic],
+                )
+            )
+        )
+    return Run(
+        store=store,
+        ws=ws,
+        session=session,
+        snapshot=snapshot,
+        checkpoint=ck,
+        plan=plan,
+        limits=limits,
+        episodes=episodes,
+        trials=trials,
+        frames=frames,
+        calls=calls,
+        events=events,
+        streams=streams,
+        written=written,
+        elapsed_s=time.perf_counter() - t_wall,
+        robot=robot,
+    )
 
 
 @pytest.fixture
@@ -389,13 +592,31 @@ LINEAGE = {
     Task: ("judge_id",),
     Checkpoint: ("task_id", "policy_adapter", "execution"),
     TrialPlan: ("task_id", "task_version", "checkpoint_ids", "judge_id"),
-    Session: ("station_id", "snapshot_id", "snapshot_digest", "operator_id", "policy_loads", "started_at_ns",
-              "ended_at_ns"),
+    Session: (
+        "station_id",
+        "snapshot_id",
+        "snapshot_digest",
+        "operator_id",
+        "policy_loads",
+        "started_at_ns",
+        "ended_at_ns",
+    ),
     PolicyCall: ("session_id", "episode_id", "checkpoint_id", "action_spec_sha256", "observations"),
     Event: ("session_id", "station_id", "topic", "sequence", "log_time_ns"),
     Stream: ("session_id", "topic", "message_count"),
-    Episode: ("session_id", "station_id", "task_id", "task_version", "trial_plan_id", "trial_index", "checkpoint_id",
-              "judge_id", "start_time_ns", "end_time_ns", "end_reason"),
+    Episode: (
+        "session_id",
+        "station_id",
+        "task_id",
+        "task_version",
+        "trial_plan_id",
+        "trial_index",
+        "checkpoint_id",
+        "judge_id",
+        "start_time_ns",
+        "end_time_ns",
+        "end_reason",
+    ),
     Trial: ("plan_id", "checkpoint_id", "station_id", "episode_id", "judge_id", "success"),
     Frame: ("session_id", "episode_id", "policy_call_id", "chunk_offset", "applied", "applied_time_ns"),
 }
@@ -549,21 +770,44 @@ def test_gap_b_a_stream_id_is_derived_from_session_and_topic(run):
         Stream(**st.model_dump(exclude={"id"}), id=new_id("strm"))
 
 
-@pytest.mark.parametrize("cls,field", [
-    (Episode, "checkpoint_id"), (Episode, "session_id"), (Episode, "trial_plan_id"), (Episode, "task_id"),
-    (Session, "snapshot_id"), (Session, "snapshot_digest"), (Trial, "checkpoint_id"), (Trial, "plan_id"),
-    (Checkpoint, "execution"), (Checkpoint, "dataset_revision_id"), (PolicyCall, "checkpoint_id"),
-    (Stream, "topic"), (Trial, "planner_config_id"), (Episode, "planner_config_id"),
-])
+@pytest.mark.parametrize(
+    "cls,field",
+    [
+        (Episode, "checkpoint_id"),
+        (Episode, "session_id"),
+        (Episode, "trial_plan_id"),
+        (Episode, "task_id"),
+        (Session, "snapshot_id"),
+        (Session, "snapshot_digest"),
+        (Trial, "checkpoint_id"),
+        (Trial, "plan_id"),
+        (Checkpoint, "execution"),
+        (Checkpoint, "dataset_revision_id"),
+        (PolicyCall, "checkpoint_id"),
+        (Stream, "topic"),
+        (Trial, "planner_config_id"),
+        (Episode, "planner_config_id"),
+    ],
+)
 def test_gap_c_lineage_is_never_repointed(run, cls, field):
     """A label changes after capture; what a result came from does not."""
     rec = next(r for r in final(run) if type(r) is cls)
     other = getattr(rec, field)
     if field.endswith("_id"):
-        other = new_id(PREFIXES[{"checkpoint_id": "checkpoint", "session_id": "session", "trial_plan_id":
-                                 "trial_plan", "task_id": "task", "snapshot_id": "station_snapshot", "plan_id":
-                                 "trial_plan", "dataset_revision_id": "dataset_revision",
-                                 "planner_config_id": "planner_config"}[field]])
+        other = new_id(
+            PREFIXES[
+                {
+                    "checkpoint_id": "checkpoint",
+                    "session_id": "session",
+                    "trial_plan_id": "trial_plan",
+                    "task_id": "task",
+                    "snapshot_id": "station_snapshot",
+                    "plan_id": "trial_plan",
+                    "dataset_revision_id": "dataset_revision",
+                    "planner_config_id": "planner_config",
+                }[field]
+            ]
+        )
     elif field == "snapshot_digest":
         other = "c" * 64
     with pytest.raises(TypeError, match="cannot change"):
@@ -626,8 +870,9 @@ def test_a_trained_checkpoint_states_its_norm_stats(run):
     with pytest.raises(ValueError, match="norm_stats_id"):
         Checkpoint(**{**body, "dataset_revision_id": new_id("ds")})
     stats = new_id("ns")
-    trained = Checkpoint(**{**body, "dataset_revision_id": new_id("ds"),
-                            "execution": {**body["execution"], "norm_stats_id": stats}})
+    trained = Checkpoint(
+        **{**body, "dataset_revision_id": new_id("ds"), "execution": {**body["execution"], "norm_stats_id": stats}}
+    )
     assert trained.execution.norm_stats_id == stats
 
 
@@ -722,25 +967,61 @@ def test_a_planner_config_is_compared_like_a_checkpoint(run):
     s = run.store
     ck, old = run.checkpoint, run.plan
     station = run.trials[0].station_id
-    plc = PlannerConfig(**w, task_id=old.task_id, adapter="rule", config={"max_steps": 3},
-                        skill_checkpoint_ids=[ck.id])
+    plc = PlannerConfig(**w, task_id=old.task_id, adapter="rule", config={"max_steps": 3}, skill_checkpoint_ids=[ck.id])
     s.put(plc)
     ics = [t.initial_condition for t in old.trials]
-    plan = TrialPlan(**w, task_id=old.task_id, task_version=old.task_version, checkpoint_ids=[ck.id],
-                     planner_config_ids=[plc.id], trials=[
-                         *({"index": 2 * i, "checkpoint_id": ck.id, "station_id": station, "pair": i,
-                            "initial_condition": ic} for i, ic in enumerate(ics)),
-                         *({"index": 2 * i + 1, "planner_config_id": plc.id, "station_id": station, "pair": i,
-                            "initial_condition": ic} for i, ic in enumerate(ics))])
+    plan = TrialPlan(
+        **w,
+        task_id=old.task_id,
+        task_version=old.task_version,
+        checkpoint_ids=[ck.id],
+        planner_config_ids=[plc.id],
+        trials=[
+            *(
+                {"index": 2 * i, "checkpoint_id": ck.id, "station_id": station, "pair": i, "initial_condition": ic}
+                for i, ic in enumerate(ics)
+            ),
+            *(
+                {
+                    "index": 2 * i + 1,
+                    "planner_config_id": plc.id,
+                    "station_id": station,
+                    "pair": i,
+                    "initial_condition": ic,
+                }
+                for i, ic in enumerate(ics)
+            ),
+        ],
+    )
     s.put(plan)
-    trials = [Trial(**w, plan_id=plan.id, index=t.index, checkpoint_id=t.checkpoint_id,
-                    planner_config_id=t.planner_config_id, station_id=station, initial_condition=t.initial_condition)
-              for t in plan.trials]
+    trials = [
+        Trial(
+            **w,
+            plan_id=plan.id,
+            index=t.index,
+            checkpoint_id=t.checkpoint_id,
+            planner_config_id=t.planner_config_id,
+            station_id=station,
+            initial_condition=t.initial_condition,
+        )
+        for t in plan.trials
+    ]
     for t in trials:
         s.put(t)
-    cmp = Comparison(**w, plan_id=plan.id, baseline_id=ck.id, candidate_id=plc.id, n_baseline=2, n_candidate=2,
-                     p_baseline=0.5, p_candidate=0.5, ci_diff=(-0.9, 0.9), p_value=1.0, decision="continue",
-                     exploratory=True)
+    cmp = Comparison(
+        **w,
+        plan_id=plan.id,
+        baseline_id=ck.id,
+        candidate_id=plc.id,
+        n_baseline=2,
+        n_candidate=2,
+        p_baseline=0.5,
+        p_candidate=0.5,
+        ci_diff=(-0.9, 0.9),
+        p_value=1.0,
+        decision="continue",
+        exploratory=True,
+    )
     s.put(cmp)
     back = s.reopen()
     assert back.get(Comparison, cmp.id) == cmp and back.get(PlannerConfig, plc.id) == plc
@@ -774,16 +1055,23 @@ def test_a_policy_may_return_predicted_futures_stored_with_its_call(run):
 
     assert {"language", "predicted_futures", "history"} <= Policy.KNOWN_CAPABILITIES
     names = ("follower/elbow_flex",)
-    chunk = ActionChunk(names=names, horizon=2, dt=DT, data=(0.0, 0.1),
-                        predicted_states=PredictedStates(names=names, horizon=2, dt=DT, data=(0.0, 0.1)),
-                        predicted_frames=[PredictedFrame(role="cam_top", offset=1, format="png", data=b"\x89PNG")])
+    chunk = ActionChunk(
+        names=names,
+        horizon=2,
+        dt=DT,
+        data=(0.0, 0.1),
+        predicted_states=PredictedStates(names=names, horizon=2, dt=DT, data=(0.0, 0.1)),
+        predicted_frames=[PredictedFrame(role="cam_top", offset=1, format="png", data=b"\x89PNG")],
+    )
     assert ActionChunk.model_validate_json(chunk.model_dump_json()) == chunk
     assert ActionChunk(names=names, horizon=1, dt=DT, data=(0.0,), predicted_frames=[]).predicted_states is None
     with pytest.raises(ValueError, match="horizon x names"):
         PredictedStates(names=names, horizon=2, dt=DT, data=(0.0,))
     call = run.calls[0]
     assert call.predicted_topics == ()  # the scripted policy predicts nothing
-    stored = call.model_copy(update={"predicted_topics": ("/policy/predicted_states", "/policy/predicted/cam_top/image")})
+    stored = call.model_copy(
+        update={"predicted_topics": ("/policy/predicted_states", "/policy/predicted/cam_top/image")}
+    )
     run.store.put(stored)
     assert run.store.reopen().get(PolicyCall, call.id).predicted_topics == stored.predicted_topics
 
@@ -843,8 +1131,11 @@ def test_scripted_policy_finishes_a_path_that_doubles_back(rows, timed):
             assert min(abs(x[0] - w[0]) for x in poses) <= p.tol
 
 
-L_PATHS = [(((0.5, 0.0), (0.5, 0.5)), 1, 5), (((0.5, 0.0), (0.5, 0.5)), 2, 10),
-           (((0.1, 0.0), (0.1, 0.1), (0.6, 0.1), (0.6, 0.6)), 1, 10)]
+L_PATHS = [
+    (((0.5, 0.0), (0.5, 0.5)), 1, 5),
+    (((0.5, 0.0), (0.5, 0.5)), 2, 10),
+    (((0.1, 0.0), (0.1, 0.1), (0.6, 0.1), (0.6, 0.6)), 1, 10),
+]
 
 
 @pytest.mark.parametrize("wps,speed,horizon", L_PATHS)
@@ -885,8 +1176,10 @@ def test_episode_start_carries_what_the_episode_ran(run):
     """A01 rebuilds Episode.checkpoint_id and planner_config_id from the episode_start event (ADR 0007)."""
     starts = {e.episode_id: e.data for e in run.events if e.type == "episode_start"}
     for ep in run.episodes:
-        assert (starts[ep.id]["checkpoint_id"], starts[ep.id]["planner_config_id"]) == (ep.checkpoint_id,
-                                                                                         ep.planner_config_id)
+        assert (starts[ep.id]["checkpoint_id"], starts[ep.id]["planner_config_id"]) == (
+            ep.checkpoint_id,
+            ep.planner_config_id,
+        )
 
 
 @pytest.mark.parametrize("contenders", [{"planner_config_id": "plc"}, {"checkpoint_id": None}])

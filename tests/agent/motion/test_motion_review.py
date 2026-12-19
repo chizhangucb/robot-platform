@@ -1,6 +1,7 @@
 """C08: a review is a person's. The agent itself (a shell holding its key, an agent member, the member behind the
 author's key), no member at all, and a member who may not run motion are all refused, recorded; a review that once
 counted stops counting when its member loses the right."""
+
 from __future__ import annotations
 
 import pytest
@@ -13,8 +14,9 @@ from rplat.station.snapshot import LOCAL_WORKSPACE_ID as WS
 def _member(platform, owner, kind="person", roles=("engineer",), subject=None, name="someone", stations=()):
     from rplat.schema import Member, Role
 
-    m = platform.meta.put(Member(workspace_id=WS, kind=kind, display_name=name,
-                                 login_subject=subject or f"fake:{name}"))  # a login subject: a live member
+    m = platform.meta.put(
+        Member(workspace_id=WS, kind=kind, display_name=name, login_subject=subject or f"fake:{name}")
+    )  # a login subject: a live member
     for r in roles:
         platform.meta.put(Role(workspace_id=WS, member_id=m.id, name=r, granted_by=owner, station_ids=tuple(stations)))
     return m.id
@@ -50,8 +52,15 @@ def test_a_shell_holding_an_agent_key_cannot_review(platform, submit, owner, run
     assert motion_watch.starts == 0
 
 
-@pytest.mark.parametrize("who, why", [(None, "no member is named"), ("", "no member is named"),
-                                      ("   ", "no member is named"), ("mem_000000000000zzzz", "not a live member")])
+@pytest.mark.parametrize(
+    "who, why",
+    [
+        (None, "no member is named"),
+        ("", "no member is named"),
+        ("   ", "no member is named"),
+        ("mem_000000000000zzzz", "not a live member"),
+    ],
+)
 def test_no_member_cannot_review(platform, submit, owner, who, why):
     sha = submit()
     with pytest.raises(M.MotionRefused, match=why):
@@ -89,8 +98,9 @@ def test_a_member_of_another_workspace_cannot_review(platform, submit, owner):
     sha = submit()
     other = new_id("ws")
     platform.meta.put(Workspace(id=other, workspace_id=other, name="elsewhere"))
-    stranger = platform.meta.put(Member(workspace_id=other, kind="person", display_name="stranger",
-                                        login_subject="fake:stranger")).id
+    stranger = platform.meta.put(
+        Member(workspace_id=other, kind="person", display_name="stranger", login_subject="fake:stranger")
+    ).id
     platform.meta.put(Role(workspace_id=other, member_id=stranger, name="admin", granted_by=stranger))
     with pytest.raises(M.MotionRefused, match="not a live member"):
         _reviewed_by(platform, sha, stranger)
@@ -125,8 +135,9 @@ def test_a_review_of_an_artifact_never_submitted_is_refused(platform, enrolled, 
         _reviewed_by(platform, "0" * 64, owner)
 
 
-def test_a_rejection_after_the_checks_and_before_the_first_command_refuses(platform, approved, run, owner,
-                                                                          monkeypatch, motion_watch):
+def test_a_rejection_after_the_checks_and_before_the_first_command_refuses(
+    platform, approved, run, owner, monkeypatch, motion_watch
+):
     """Deterministic interleaving: a person rejects the bytes between ``ready`` and the run; the reviews read again
     as the skills are made refuse it before System 0 starts."""
     from rplat.agent import cell

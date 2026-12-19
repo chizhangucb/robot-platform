@@ -1,6 +1,7 @@
 """What the C02 rollout tests share: a home with ten simulated stations made from one template over two sites, three
 trained checkpoints (good, a second good one, a deliberately worse one) measured on this host, people who may and
 may not roll out, and the good checkpoint promoted on every station as its starting point."""
+
 from __future__ import annotations
 
 import shutil
@@ -34,8 +35,13 @@ class Fleet:
     agent: str  # an agent member with the Engineer role: may not
 
 
-def seeded(*, regress: set[str] = frozenset(), incomplete: set[str] = frozenset(), error: set[str] = frozenset(),
-           calls: list | None = None):
+def seeded(
+    *,
+    regress: set[str] = frozenset(),
+    incomplete: set[str] = frozenset(),
+    error: set[str] = frozenset(),
+    calls: list | None = None,
+):
     """A trial runner for ``check_regression`` with outcomes fixed in advance, by station id: at a station in
     ``regress`` the baseline always succeeds and the candidate always fails; in ``incomplete`` no trial is judged;
     in ``error`` it raises; elsewhere both always succeed. ``calls`` collects the station ids it ran on."""
@@ -58,11 +64,22 @@ def seeded(*, regress: set[str] = frozenset(), incomplete: set[str] = frozenset(
                 ok = s.checkpoint_id == base
             else:
                 ok = True
-            out.append(platform.meta.put(Trial(
-                workspace_id=plan.workspace_id, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                station_id=s.station_id, initial_condition=s.initial_condition, success=ok,
-                judge_id=sim_truth_id(platform.meta, plan.workspace_id))))
+            out.append(
+                platform.meta.put(
+                    Trial(
+                        workspace_id=plan.workspace_id,
+                        plan_id=plan.id,
+                        index=s.index,
+                        checkpoint_id=s.checkpoint_id,
+                        station_id=s.station_id,
+                        initial_condition=s.initial_condition,
+                        success=ok,
+                        judge_id=sim_truth_id(platform.meta, plan.workspace_id),
+                    )
+                )
+            )
         return out
+
     return run
 
 
@@ -79,9 +96,12 @@ def build(home: Path) -> Fleet:
     p = t.platform
     extra = {}
     for name, over in (("good2", {"seed": 1}), ("worse", {"steps": 5})):
-        extra[name] = train_checkpoint(p, revision_id=t.revised.revision.id,
-                                       recipe=TrainRecipe.from_dict(recipe_dict(name=name, **over)),
-                                       member_id=t.member).checkpoint.id
+        extra[name] = train_checkpoint(
+            p,
+            revision_id=t.revised.revision.id,
+            recipe=TrainRecipe.from_dict(recipe_dict(name=name, **over)),
+            member_id=t.member,
+        ).checkpoint.id
     good = t.outcome.checkpoint.id
     for ck in (good, *extra.values()):
         _measure(p, ck)
@@ -89,11 +109,27 @@ def build(home: Path) -> Fleet:
     made = create_fleet(p, workspace_id=WS, template=tpl, n=N, sites=["site-1", "site-2"], allow_fakes=True)
     ppl = people(p.meta, WS)
     for st in made.stations:
-        promote(p, good, station=st.name, member_id=ppl.alice_member, workspace_id=WS,
-                wiring=wiring_for(tpl, st.name), allow_fakes=True)
+        promote(
+            p,
+            good,
+            station=st.name,
+            member_id=ppl.alice_member,
+            workspace_id=WS,
+            wiring=wiring_for(tpl, st.name),
+            allow_fakes=True,
+        )
     reset_stations()
-    return Fleet(home, good, extra["good2"], extra["worse"], tpl.id, [s.name for s in made.stations], ppl.alice_member,
-                 derived_id("mem", WS, "user:oscar@example.com"), ppl.agent_member)
+    return Fleet(
+        home,
+        good,
+        extra["good2"],
+        extra["worse"],
+        tpl.id,
+        [s.name for s in made.stations],
+        ppl.alice_member,
+        derived_id("mem", WS, "user:oscar@example.com"),
+        ppl.agent_member,
+    )
 
 
 @pytest.fixture(scope="session")

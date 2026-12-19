@@ -1,6 +1,7 @@
 """Lesson: the dry run is a tested contract with I/O tripwires. The motion's own driver runs against a virtual arm;
 anything it reaches past the dry run (the write boundary, a file, the network, a device) trips it with a named
 reason, and a motion whose dry run trips is never stored."""
+
 import socket
 
 import pytest
@@ -18,14 +19,18 @@ def test_a_clean_motion_passes_its_dry_run(platform, enrolled, submit):
     assert dr.ok and dr.finished and dr.trips == () and dr.rows > 0
 
 
-@pytest.mark.parametrize("reach, kind", [
-    (lambda tmp: System0.command(object.__new__(System0), None), "arm_write"),
-    (lambda tmp: open(tmp / "escaped", "w"), "file"),
-    (lambda tmp: socket.socket(socket.AF_UNIX), "network"),
-    (lambda tmp: open("/dev/zero", "rb"), "bus"),
-])
-def test_a_motion_whose_driver_reaches_past_the_dry_run_trips_and_is_not_stored(platform, submit, monkeypatch,
-                                                                                tmp_path, reach, kind):
+@pytest.mark.parametrize(
+    "reach, kind",
+    [
+        (lambda tmp: System0.command(object.__new__(System0), None), "arm_write"),
+        (lambda tmp: open(tmp / "escaped", "w"), "file"),
+        (lambda tmp: socket.socket(socket.AF_UNIX), "network"),
+        (lambda tmp: open("/dev/zero", "rb"), "bus"),
+    ],
+)
+def test_a_motion_whose_driver_reaches_past_the_dry_run_trips_and_is_not_stored(
+    platform, submit, monkeypatch, tmp_path, reach, kind
+):
     from rplat.agent import dryrun as D
 
     real = M.MotionSkills.step

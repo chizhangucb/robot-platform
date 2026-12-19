@@ -1,5 +1,6 @@
 """B14 job runner: targets by config (fail closed), attempts through the ledger, mirror and resume, a person's yes
 per attempt above the threshold, the journal's one writer per entry, and honest endings."""
+
 from __future__ import annotations
 
 import math
@@ -27,18 +28,21 @@ def test_no_file_means_local_only(tmp_path):
     assert jobs.load_targets(tmp_path) == {"local": jobs.Target("local", "local")}
 
 
-@pytest.mark.parametrize("text,word", [
-    ("[]", "one key, targets"),
-    ("targets: {}", "one key, targets"),
-    ("targets: {gpu: {adapter: fake_cloud}}\nextra: 1", "one key, targets"),
-    ("targets: {Bad: {adapter: fake_cloud}}", "must match"),
-    ("targets: {gpu: {adapter: nope}}", "no compute adapter"),
-    ("targets: {gpu: {adapter: fake_cloud, price: 1}}", "must be a mapping with adapter"),
-    ("targets: {gpu: {options: {}}}", "must be a mapping with adapter"),
-    ("targets: {gpu: {adapter: fake_cloud, options: [1]}}", "options must be a mapping"),
-    ("targets: [", "cannot read"),
-    ("targets:\n  gpu: {adapter: fake_cloud}\n  gpu: {adapter: local}", "duplicate key 'targets.gpu'"),
-])
+@pytest.mark.parametrize(
+    "text,word",
+    [
+        ("[]", "one key, targets"),
+        ("targets: {}", "one key, targets"),
+        ("targets: {gpu: {adapter: fake_cloud}}\nextra: 1", "one key, targets"),
+        ("targets: {Bad: {adapter: fake_cloud}}", "must match"),
+        ("targets: {gpu: {adapter: nope}}", "no compute adapter"),
+        ("targets: {gpu: {adapter: fake_cloud, price: 1}}", "must be a mapping with adapter"),
+        ("targets: {gpu: {options: {}}}", "must be a mapping with adapter"),
+        ("targets: {gpu: {adapter: fake_cloud, options: [1]}}", "options must be a mapping"),
+        ("targets: [", "cannot read"),
+        ("targets:\n  gpu: {adapter: fake_cloud}\n  gpu: {adapter: local}", "duplicate key 'targets.gpu'"),
+    ],
+)
 def test_a_malformed_target_file_is_refused_by_name(tmp_path, text, word):
     write(tmp_path, text)
     with pytest.raises(jobs.JobsRefused, match=word):
@@ -85,13 +89,23 @@ def test_a_paid_adapter_that_cannot_be_tracked_is_refused(tmp_path):
 # ---------------------------------------------------------------- arguments and money
 
 
-@pytest.mark.parametrize("kw,word", [
-    (dict(name=" "), "name"), (dict(command=[]), "command"), (dict(command=["ok", ""]), "command"),
-    (dict(max_seconds=math.nan), "max_seconds"), (dict(max_seconds=0), "max_seconds"),
-    (dict(max_seconds=True), "max_seconds"), (dict(gpu=""), "gpu"), (dict(env={"A": 1}), "env"),
-    (dict(max_attempts=0), "max_attempts"), (dict(max_attempts=11), "max_attempts"),
-    (dict(workspace_id="local"), "workspace"), (dict(member_id="alice"), "member"),
-])
+@pytest.mark.parametrize(
+    "kw,word",
+    [
+        (dict(name=" "), "name"),
+        (dict(command=[]), "command"),
+        (dict(command=["ok", ""]), "command"),
+        (dict(max_seconds=math.nan), "max_seconds"),
+        (dict(max_seconds=0), "max_seconds"),
+        (dict(max_seconds=True), "max_seconds"),
+        (dict(gpu=""), "gpu"),
+        (dict(env={"A": 1}), "env"),
+        (dict(max_attempts=0), "max_attempts"),
+        (dict(max_attempts=11), "max_attempts"),
+        (dict(workspace_id="local"), "workspace"),
+        (dict(member_id="alice"), "member"),
+    ],
+)
 def test_bad_arguments_are_refused_before_anything(tmp_path, kw, word):
     p, fc = home(tmp_path), cloud(tmp_path)
     with pytest.raises(jobs.JobsRefused, match=word):
@@ -99,8 +113,9 @@ def test_bad_arguments_are_refused_before_anything(tmp_path, kw, word):
     assert fc.resources() == () and ledger_rows(p) == []
 
 
-@pytest.mark.parametrize("usd,want", [(0, "0.00"), (0.001, "0.01"), (0.01, "0.01"), (0.010000001, "0.02"),
-                                      (1.0, "1.00")])
+@pytest.mark.parametrize(
+    "usd,want", [(0, "0.00"), (0.001, "0.01"), (0.01, "0.01"), (0.010000001, "0.02"), (1.0, "1.00")]
+)
 def test_charges_round_up_to_the_cent(usd, want):
     assert jobs.cents_up(usd) == Decimal(want)
 
@@ -129,11 +144,23 @@ def test_the_job_is_capped_at_what_the_ledger_admitted(tmp_path):
 
 def test_a_local_target_mirrors_and_records_free_attempts(tmp_path):
     p = home(tmp_path)
-    r = jobs.run_job(p, target="local", name="fit", command=train_cmd(20, 5, 0.0), max_seconds=30, workspace_id=WS,
-                     member_id=MEM, policy=policy(cap="0.00"), poll_s=0.01, mirror_every_s=0.01)
+    r = jobs.run_job(
+        p,
+        target="local",
+        name="fit",
+        command=train_cmd(20, 5, 0.0),
+        max_seconds=30,
+        workspace_id=WS,
+        member_id=MEM,
+        policy=policy(cap="0.00"),
+        poll_s=0.01,
+        mirror_every_s=0.01,
+    )
     assert r.state == "succeeded" and "final.json" in r.mirrored
     assert [(x["kind"], x["amount"], x["provider"]) for x in ledger_rows(p)] == [
-        ("estimate", "0.00", "local"), ("actual", "0.00", "local")]
+        ("estimate", "0.00", "local"),
+        ("actual", "0.00", "local"),
+    ]
 
 
 # ---------------------------------------------------------------- resume
@@ -292,7 +319,6 @@ def test_list_shows_state_attempts_and_cost_so_far(tmp_path):
     assert row["outstanding"] == "0.00"
 
 
-
 # ---------------------------------------------------------------- one runner per attempt
 
 
@@ -301,8 +327,9 @@ def test_a_run_that_has_not_ended_does_not_resume(tmp_path):
     r = run(p, fc, before_attempt=drop_first(2), max_attempts=1)
     j = jobs.journal(p.meta, WS, r.run_id)
     rid = "job_0000000000000003"  # the same run entry with no end yet: a runner may still follow it
-    jobs.append(p.meta, WS, rid, "run", **{k: v for k, v in j.head.items()
-                                           if k not in ("run_id", "seq", "entry", "at")})
+    jobs.append(
+        p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")}
+    )
     with pytest.raises(jobs.JobsRefused, match="has not ended"):
         run(p, fc, resume_run=rid)
 
@@ -336,10 +363,21 @@ def test_a_claim_whose_runner_died_is_closed_by_a_sweep(tmp_path):
     assert jobs.journal(p.meta, WS, r.run_id).attempt_end(2) is None, "its runner runs: time is no proof"
     assert any("not closed here" in x for x in late.problems)
     j = jobs.journal(p.meta, WS, r.run_id)
-    jobs.append(p.meta, WS, r.run_id, "end", state="failed", reason="test: the claim above is withdrawn",
-                request_id=None)
-    jobs.append(p.meta, WS, r.run_id, "attempt_end", attempt=2, state="failed", detail="withdrawn", dropped=False,
-                cost_usd=0.0, seconds=0.0)
+    jobs.append(
+        p.meta, WS, r.run_id, "end", state="failed", reason="test: the claim above is withdrawn", request_id=None
+    )
+    jobs.append(
+        p.meta,
+        WS,
+        r.run_id,
+        "attempt_end",
+        attempt=2,
+        state="failed",
+        detail="withdrawn",
+        dropped=False,
+        cost_usd=0.0,
+        seconds=0.0,
+    )
     jobs.append(p.meta, WS, r.run_id, "claim", attempt=3, runner=dead_runner())
     jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)  # proven gone: closed at once, no window
     j = jobs.journal(p.meta, WS, r.run_id)
@@ -427,21 +465,50 @@ def test_a_sweep_never_settles_an_unknown_charge_at_zero(tmp_path):
 
     class NoPrice(FakeCloud):
         def resources(self):
-            return (Resource(id="job-1", job_id="job-1", state="stopped", usd_per_hour=0.0, cost_usd=0.0,
-                             started_at=0.0, cost_known=False),)
+            return (
+                Resource(
+                    id="job-1",
+                    job_id="job-1",
+                    state="stopped",
+                    usd_per_hour=0.0,
+                    cost_usd=0.0,
+                    started_at=0.0,
+                    cost_known=False,
+                ),
+            )
 
     p = home(tmp_path)
     fc = cloud(tmp_path)
     r = run(p, fc, cmd=["true"])
     j = jobs.journal(p.meta, WS, r.run_id)
     row = jobs.Ledger(p.meta, WS, policy()).admit(
-        jobs.Estimate(amount=Decimal("1.00"), currency="USD", provider="cloud_jobs", resource="attempt",
-                      basis="estimate: at most 1.00"), requested_by=MEM)
+        jobs.Estimate(
+            amount=Decimal("1.00"),
+            currency="USD",
+            provider="cloud_jobs",
+            resource="attempt",
+            basis="estimate: at most 1.00",
+        ),
+        requested_by=MEM,
+    )
     rid = "job_0000000000000009"
-    jobs.append(p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")})
+    jobs.append(
+        p.meta, WS, rid, "run", **{k: v for k, v in j.head.items() if k not in ("run_id", "seq", "entry", "at")}
+    )
     jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=dead_runner())
-    jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id="job-1", estimate_id=row.id, max_cost_usd="1.00",
-                max_seconds=60.0, started_at=0.0, resumed_from={})
+    jobs.append(
+        p.meta,
+        WS,
+        rid,
+        "attempt",
+        attempt=1,
+        job_id="job-1",
+        estimate_id=row.id,
+        max_cost_usd="1.00",
+        max_seconds=60.0,
+        started_at=0.0,
+        resumed_from={},
+    )
     rep = jobs.sweep(p, "gpu", adapter=NoPrice(root=tmp_path / "noprice", usd_per_hour=36.0), workspace_id=WS)
     assert rep.actuals == [] and any("cannot say what job-1 charged" in x for x in rep.problems)
     assert jobs.journal(p.meta, WS, rid).actual(1) is None
@@ -581,23 +648,59 @@ def test_a_resource_another_target_owns_is_never_swept_here(tmp_path):
     rid = "job_00000000000000a1"
     est = jobs.attempt_estimate(fc, spec, target="gpu-a", run_id=rid, attempt=1, currency="USD", expected=None)
     row = jobs.Ledger(p.meta, WS, policy()).admit(est, requested_by=MEM)
-    jobs.append(p.meta, WS, rid, "run", target="gpu-a", adapter="fake_cloud", name="live fit", paid=True,
-                max_seconds=60.0, member_id=MEM)
+    jobs.append(
+        p.meta,
+        WS,
+        rid,
+        "run",
+        target="gpu-a",
+        adapter="fake_cloud",
+        name="live fit",
+        paid=True,
+        max_seconds=60.0,
+        member_id=MEM,
+    )
     jobs.append(p.meta, WS, rid, "claim", attempt=1)
     jid = fc.submit(spec)
     try:
-        jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id=jid, estimate_id=row.id, max_seconds=60.0,
-                    started_at=time.time())
+        jobs.append(
+            p.meta,
+            WS,
+            rid,
+            "attempt",
+            attempt=1,
+            job_id=jid,
+            estimate_id=row.id,
+            max_seconds=60.0,
+            started_at=time.time(),
+        )
         assert jobs.sweep(p, "gpu-a", adapter=fc, workspace_id=WS).in_flight != []
         other = jobs.sweep(p, "gpu-b", adapter=shared, workspace_id=WS, terminate=True, teardown_s=0.2)
         assert other.terminated == [] and other.leftovers == [] and other.billing_leftovers == []
         assert [x["target"] for x in other.elsewhere] == ["gpu-a"]
         assert fc.status(jid).state == "running"
         # its attempt ended: still gpu-a's to judge, never gpu-b's
-        jobs.append(p.meta, WS, rid, "attempt_end", attempt=1, state="succeeded", detail="", dropped=False,
-                    cost_usd=0.0, seconds=1.0)
-        late = jobs.sweep(p, "gpu-b", adapter=shared, workspace_id=WS, terminate=True, teardown_s=0.2,
-                          now=time.time() + 60 + jobs.STALE_S + 1)
+        jobs.append(
+            p.meta,
+            WS,
+            rid,
+            "attempt_end",
+            attempt=1,
+            state="succeeded",
+            detail="",
+            dropped=False,
+            cost_usd=0.0,
+            seconds=1.0,
+        )
+        late = jobs.sweep(
+            p,
+            "gpu-b",
+            adapter=shared,
+            workspace_id=WS,
+            terminate=True,
+            teardown_s=0.2,
+            now=time.time() + 60 + jobs.STALE_S + 1,
+        )
         assert late.terminated == [] and late.leftovers == [] and fc.status(jid).state == "running"
     finally:
         fc.cancel(jid)
@@ -612,8 +715,18 @@ def test_a_claim_on_another_target_keeps_an_unnamed_resource_in_flight(tmp_path)
     from rplat.slots import JobSpec
 
     rid = "job_00000000000000a2"
-    jobs.append(p.meta, WS, rid, "run", target="gpu-a", adapter="fake_cloud", name="fit", paid=True,
-                max_seconds=60.0, member_id=MEM)
+    jobs.append(
+        p.meta,
+        WS,
+        rid,
+        "run",
+        target="gpu-a",
+        adapter="fake_cloud",
+        name="fit",
+        paid=True,
+        max_seconds=60.0,
+        member_id=MEM,
+    )
     jobs.append(p.meta, WS, rid, "claim", attempt=1)
     jid = fc.submit(JobSpec("fit", ("sleep", "30"), 1.0, 60.0))
     try:
@@ -626,6 +739,7 @@ def test_a_claim_on_another_target_keeps_an_unnamed_resource_in_flight(tmp_path)
 
 def _unpullable(tmp_path, fails_after_done: int | None = None, names=None):
     """A fake whose pulls fail once its job ended (all of them, or the first ``fails_after_done``)."""
+
     class Unpullable(FakeCloud):
         failed = 0
 
@@ -688,8 +802,14 @@ def test_a_kept_machine_that_bills_is_stopped_before_it_passes_what_was_admitted
     again when the provider ignores the first terminate."""
     p = home(tmp_path)
     fc = _unpullable(tmp_path)
-    r = run(p, fc, cmd=["true"], max_seconds=8, mirror_every_s=0.2,
-            before_attempt=lambda a, n: a.leak_next(ignored_terminates=1))
+    r = run(
+        p,
+        fc,
+        cmd=["true"],
+        max_seconds=8,
+        mirror_every_s=0.2,
+        before_attempt=lambda a, n: a.leak_next(ignored_terminates=1),
+    )
     (a,) = r.attempts
     assert r.state == "failed" and a.unmirrored and a.leftovers == [], r.reason
     (res,) = [x for x in fc.resources() if x.job_id == a.job_id]
@@ -744,8 +864,12 @@ def test_each_ending_is_written_once(tmp_path):
     runner whose run was ended under it reports that end, not its own."""
     p, fc = home(tmp_path), cloud(tmp_path)
     r = run(p, fc, cmd=["true"])
-    assert jobs._end_attempt(p.meta, WS, r.run_id, 1, state="failed", detail="late", dropped=False, cost_usd=0.0,
-                             seconds=0.0) is None
+    assert (
+        jobs._end_attempt(
+            p.meta, WS, r.run_id, 1, state="failed", detail="late", dropped=False, cost_usd=0.0, seconds=0.0
+        )
+        is None
+    )
     j = jobs.journal(p.meta, WS, r.run_id)
     assert jobs._end_run(p.meta, WS, r.run_id, -1, state="failed", reason="late", request_id=None) is None
     j = jobs.journal(p.meta, WS, r.run_id)
@@ -761,16 +885,51 @@ def _orphan(p, fc, cmd):
     from rplat.slots import JobSpec
 
     run_id = new_id("job")
-    est = Ledger(p.meta, WS, policy()).admit(jobs.attempt_estimate(
-        fc, JobSpec("x", tuple(cmd), 1.0, 30.0), target="gpu", run_id=run_id, attempt=1, currency="USD",
-        expected=None), requested_by=MEM)
+    est = Ledger(p.meta, WS, policy()).admit(
+        jobs.attempt_estimate(
+            fc,
+            JobSpec("x", tuple(cmd), 1.0, 30.0),
+            target="gpu",
+            run_id=run_id,
+            attempt=1,
+            currency="USD",
+            expected=None,
+        ),
+        requested_by=MEM,
+    )
     jid = fc.submit_resumable(JobSpec("x", tuple(cmd), float(est.amount), 30.0), None)
-    jobs.append(p.meta, WS, run_id, "run", target="gpu", adapter="fake_cloud", name="x", command=list(cmd),
-                command_digest="d", gpu=None, max_seconds=30.0, max_attempts=1, mirror=True, paid=True, member_id=MEM,
-                env_keys=[])
+    jobs.append(
+        p.meta,
+        WS,
+        run_id,
+        "run",
+        target="gpu",
+        adapter="fake_cloud",
+        name="x",
+        command=list(cmd),
+        command_digest="d",
+        gpu=None,
+        max_seconds=30.0,
+        max_attempts=1,
+        mirror=True,
+        paid=True,
+        member_id=MEM,
+        env_keys=[],
+    )
     jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
-    jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id=est.id, max_cost_usd=str(est.amount),
-                max_seconds=30.0, started_at=time.time(), resumed_from={})
+    jobs.append(
+        p.meta,
+        WS,
+        run_id,
+        "attempt",
+        attempt=1,
+        job_id=jid,
+        estimate_id=est.id,
+        max_cost_usd=str(est.amount),
+        max_seconds=30.0,
+        started_at=time.time(),
+        resumed_from={},
+    )
     for _ in range(100):
         if list(fc.root.rglob("a.ckpt")):
             break
@@ -852,11 +1011,13 @@ def test_a_sweep_stops_the_job_before_its_last_pull_so_a_save_on_sigterm_is_mirr
     the pull (a save in its SIGTERM handler) was never mirrored and no loss was recorded. Now it stops the job first,
     then pulls."""
     p, fc = home(tmp_path), cloud(tmp_path)
-    writer = ("import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
-              "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
-              "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
-              "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.ckpt'), sys.exit(0)))\n"
-              "save('a.ckpt')\ntime.sleep(30)\n")
+    writer = (
+        "import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
+        "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
+        "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
+        "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.ckpt'), sys.exit(0)))\n"
+        "save('a.ckpt')\ntime.sleep(30)\n"
+    )
     run_id = _orphan(p, fc, [sys.executable, "-c", writer])
     rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS, terminate=True, teardown_s=1)
     j = jobs.journal(p.meta, WS, run_id)
@@ -886,8 +1047,13 @@ def test_a_kept_machines_slow_pull_is_cut_off_inside_what_was_admitted(tmp_path,
     monkeypatch.setattr(fc, "pull_checkpoints", slow_after_the_end)
     t0 = time.monotonic()
     try:
-        r = run(p, fc, cmd=train_cmd(steps=10, every=5, sleep_s=0.01), max_seconds=4,
-                before_attempt=lambda ad, n: ad.leak_next())
+        r = run(
+            p,
+            fc,
+            cmd=train_cmd(steps=10, every=5, sleep_s=0.01),
+            max_seconds=4,
+            before_attempt=lambda ad, n: ad.leak_next(),
+        )
     finally:
         release.set()
     took = time.monotonic() - t0
@@ -923,6 +1089,7 @@ def test_a_submit_whose_answer_is_lost_follows_the_job_it_names(tmp_path):
 def test_a_submit_whose_job_cannot_be_named_is_never_ended_by_a_sweep_or_resumed(tmp_path):
     """The rule behind ssh_slow_supervisor for an adapter that cannot name the job: no end, no resume, and a sweep
     after its runner died does not end it either (a free target, where no charge needs settling, included)."""
+
     class Flaky(FakeCloud):
         def submit_resumable(self, job, resume_from):
             raise ConnectionError("timed out talking to the provider")
@@ -933,12 +1100,40 @@ def test_a_submit_whose_job_cannot_be_named_is_never_ended_by_a_sweep_or_resumed
     with pytest.raises(jobs.JobsRefused, match="has not ended"):
         run(p, cloud(tmp_path), cmd=["true"], resume_run=r.run_id)
     rid = "job_0000000000000055"  # the same, on a free target, its runner proven gone
-    jobs.append(p.meta, WS, rid, "run", target="gpu", adapter="ssh", name="x", command=["true"], command_digest="d",
-                gpu=None, max_seconds=60.0, max_attempts=1, mirror=True, paid=False, member_id=MEM, env_keys=[])
+    jobs.append(
+        p.meta,
+        WS,
+        rid,
+        "run",
+        target="gpu",
+        adapter="ssh",
+        name="x",
+        command=["true"],
+        command_digest="d",
+        gpu=None,
+        max_seconds=60.0,
+        max_attempts=1,
+        mirror=True,
+        paid=False,
+        member_id=MEM,
+        env_keys=[],
+    )
     jobs.append(p.meta, WS, rid, "claim", attempt=1, runner=dead_runner())
-    jobs.append(p.meta, WS, rid, "attempt", attempt=1, job_id=None, estimate_id="cost_0000000000000001",
-                max_cost_usd="0.00", max_seconds=60.0, submitted_at=0.0, started_at=0.0, resumed_from={},
-                submit_unknown="ConnectionError: lost")
+    jobs.append(
+        p.meta,
+        WS,
+        rid,
+        "attempt",
+        attempt=1,
+        job_id=None,
+        estimate_id="cost_0000000000000001",
+        max_cost_usd="0.00",
+        max_seconds=60.0,
+        submitted_at=0.0,
+        started_at=0.0,
+        resumed_from={},
+        submit_unknown="ConnectionError: lost",
+    )
     rep = jobs.sweep(p, "gpu", adapter=fc, workspace_id=WS)
     j = jobs.journal(p.meta, WS, rid)
     assert j.attempt_end(1) is None and j.end is None and any("outcome is unknown" in x for x in rep.problems)

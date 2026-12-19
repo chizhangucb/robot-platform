@@ -1,4 +1,5 @@
 """LeRobot import: a fixture dataset round trips, rights and hashes are recorded, bad data is refused or flagged."""
+
 import hashlib
 import math
 
@@ -39,8 +40,13 @@ def test_a_fixture_dataset_round_trips(tmp_path, layout):
         fr = frames_of(r.written.path)
         reader = SessionReader(r.written.path)
         assert reader.sealed and reader.meta.mode == "teleop"
-        got.append(([f.commanded for f in fr], [m.data["position"] for m in reader.messages(["/arm/follower/joint_states"])],
-                    [f.log_time_ns for f in fr]))
+        got.append(
+            (
+                [f.commanded for f in fr],
+                [m.data["position"] for m in reader.messages(["/arm/follower/joint_states"])],
+                [f.log_time_ns for f in fr],
+            )
+        )
         assert [s.names for s in reader.streams() if s.kind == "joint_states"] == [JOINTS]  # ".pos" is gone
         ep = idx.episode(ep_id)
         assert ep.num_frames == 40 and ep.source == "real" and not ep.validity_flags and ep.end_reason == "finished"
@@ -110,8 +116,11 @@ def test_rights_are_recorded_for_every_episode_and_session(tmp_path, root):
 def test_every_source_file_is_hashed_in_the_session(tmp_path, root):
     src, idx, results = do_import(root, tmp_path / "home")
     d = idx.events(results[0].written.session_id, type="source_import")[0].data
-    want = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*")
-            if p.is_file() and p.relative_to(root).parts[0] in ("data", "meta", "README.md")}
+    want = {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in root.rglob("*")
+        if p.is_file() and p.relative_to(root).parts[0] in ("data", "meta", "README.md")
+    }
     assert d["files"] == want and "data/chunk-000/file-000.parquet" in want
 
 
@@ -142,8 +151,17 @@ def test_an_export_label_written_around_the_guard_still_does_not_count(tmp_path)
     _, idx, _ = do_import(root, tmp_path / "home")
     ep = idx.episodes()[0]
     rows = idx.rows("label")
-    rows.append({"workspace_id": ep.workspace_id, "session_id": ep.session_id, "episode_id": ep.id,
-                 "key": "allowed_export", "value": "lerobot_v3", "member_id": None, "time_ns": 1})
+    rows.append(
+        {
+            "workspace_id": ep.workspace_id,
+            "session_id": ep.session_id,
+            "episode_id": ep.id,
+            "key": "allowed_export",
+            "value": "lerobot_v3",
+            "member_id": None,
+            "time_ns": 1,
+        }
+    )
     idx._write("label", rows)
     assert idx.episode(ep.id).allowed_exports == () and idx.episodes()[0].allowed_exports == ()
 
@@ -196,7 +214,9 @@ def test_a_plausibility_check_only_warns(tmp_path):
 def test_the_unit_comes_from_metadata_when_the_dataset_states_it(tmp_path):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=10, unit="degrees")
     src = LeRobotImport(root)
-    assert src.provenance()["units"] == "radians" and "stated in the dataset's metadata" in src.provenance()["units_basis"]
+    assert (
+        src.provenance()["units"] == "radians" and "stated in the dataset's metadata" in src.provenance()["units_basis"]
+    )
     with pytest.raises(ImportRefused, match="metadata says degrees but units='radians'"):
         LeRobotImport(root, units="radians")
 
@@ -271,8 +291,7 @@ def test_a_row_of_the_wrong_width_is_refused(root):
 
 
 def test_joint_order_that_differs_between_action_and_state_is_refused(tmp_path):
-    root = write_dataset(tmp_path / "ds", episodes=1, frames=10,
-                         state_names=[f"{j}.pos" for j in reversed(JOINTS)])
+    root = write_dataset(tmp_path / "ds", episodes=1, frames=10, state_names=[f"{j}.pos" for j in reversed(JOINTS)])
     refused(root, "joint order differs")
 
 
@@ -432,6 +451,7 @@ def test_a_hole_in_the_timestamps_fails_the_stream_rate_check(tmp_path):
 
 def test_data_slower_than_its_declared_rate_fails_the_stream_rate_check(tmp_path):
     root = write_dataset(tmp_path / "ds", episodes=1, frames=60)
+
     def say_100(d):  # the file says 100 Hz, the rows are 30 Hz (no feature states its own fps: that is refused, E1)
         d["fps"] = 100
         for k in ("action", "observation.state"):
@@ -463,11 +483,15 @@ def test_imported_sessions_go_through_the_dataset_checks_like_captured_ones(tmp_
     ids = {}
     for name, root in (("good", good), ("bad", bad)):
         src = LeRobotImport(root)
-        t = Target(w.ws or "ws_000000000000000b", "sta_00000000000000aa", "snap_00000000000000aa", "ab" * 32,
-                   tmp_path / "world" / "raw")
+        t = Target(
+            w.ws or "ws_000000000000000b",
+            "sta_00000000000000aa",
+            "snap_00000000000000aa",
+            "ab" * 32,
+            tmp_path / "world" / "raw",
+        )
         w.ws = t.workspace_id
-        for r in index_and_gate_all(write_sessions(src.episodes(9), t, src.provenance(), nominal_hz=src.fps),
-                                    w.index):
+        for r in index_and_gate_all(write_sessions(src.episodes(9), t, src.provenance(), nominal_hz=src.fps), w.index):
             assert r.gate_passed == (name == "good")  # the bad one really fails the gate
             ids.setdefault(name, []).append((r.written.session_id, r.written.episode_ids[0], r.written.path))
             w.ds.paths[r.written.session_id] = r.written.path

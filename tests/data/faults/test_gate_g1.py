@@ -10,6 +10,7 @@ CHI-1019 item 2: 60 and 120 Hz sessions failed ``stream_rate`` under load. The g
 loop skipped those ticks, so those samples do not exist. It still fails, and the finding now names the station's
 own record of the skipped ticks, so it is not read as a sensor fault.
 """
+
 from __future__ import annotations
 
 import io
@@ -123,14 +124,20 @@ def test_texture_hit_points_are_in_front_of_the_camera(cam_z):
 T0 = 1_800_000_000_000_000_000
 
 
-def record_loop(path, *, hz=60.0, seconds=3.0, keep=lambda k: True, control_loop: dict | None = None,
-                cam_keep=None):
+def record_loop(path, *, hz=60.0, seconds=3.0, keep=lambda k: True, control_loop: dict | None = None, cam_keep=None):
     """One arm and one camera at ``hz``, sensed and commanded on the ticks ``keep(k)`` says ran (a loop that skips a
     tick senses nothing for it). ``control_loop``: the station's own event for the episode (``ticks``, ``skipped``,
     ``rate_hz``), written as the loop writes it. ``cam_keep``: a camera dropping frames on its own."""
     t = [T0]
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="ef" * 32, mode="sim", started_at_ns=T0)
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ef" * 32,
+        mode="sim",
+        started_at_ns=T0,
+    )
     w = SessionWriter(path, meta, clock_ns=lambda: t[0])
     w.add_arm("arm", ["j"], hz)
     w.add_camera("cam", hz)
@@ -170,8 +177,9 @@ def rate_findings(r):
 def test_a_loop_that_fell_behind_still_fails_and_the_finding_says_why(tmp_path):
     n = 180
     ran = sum(every_other_of_five(k) for k in range(1, n + 1))
-    path, ep = record_loop(tmp_path / "behind.mcap", keep=every_other_of_five,
-                           control_loop={"ticks": ran, "skipped": n - ran})
+    path, ep = record_loop(
+        tmp_path / "behind.mcap", keep=every_other_of_five, control_loop={"ticks": ran, "skipped": n - ran}
+    )
     r = gate_session(path)
     assert [c.name for c in r.failed] == ["stream_rate"], r.render()
     fs = rate_findings(r)
@@ -187,8 +195,9 @@ def test_a_loop_that_fell_behind_still_fails_and_the_finding_says_why(tmp_path):
 def test_a_sensor_that_drops_frames_on_its_own_is_not_blamed_on_the_loop(tmp_path):
     """The loop ran every tick (its event says 0 skipped), the camera alone delivered 36 Hz: a sensor fault, named as
     before with no loop note."""
-    path, _ = record_loop(tmp_path / "cam.mcap", cam_keep=every_other_of_five,
-                          control_loop={"ticks": 180, "skipped": 0})
+    path, _ = record_loop(
+        tmp_path / "cam.mcap", cam_keep=every_other_of_five, control_loop={"ticks": 180, "skipped": 0}
+    )
     r = gate_session(path)
     fs = rate_findings(r)
     assert [f.stream for f in fs] == ["/camera/cam/image/compressed"], r.render()
@@ -201,8 +210,16 @@ def test_no_loop_record_still_fails_with_no_note(tmp_path):
     assert len(fs) == 2 and all("skipped" not in f.message for f in fs)
 
 
-@pytest.mark.parametrize("bad", [{"ticks": "108", "skipped": 72}, {"ticks": 108, "skipped": True},
-                                 {"ticks": 108, "skipped": -72}, {"ticks": 108}, {"skipped": 72}])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"ticks": "108", "skipped": 72},
+        {"ticks": 108, "skipped": True},
+        {"ticks": 108, "skipped": -72},
+        {"ticks": 108},
+        {"skipped": 72},
+    ],
+)
 def test_a_malformed_loop_record_adds_no_note_and_never_passes_the_session(tmp_path, bad):
     path, _ = record_loop(tmp_path / "bad.mcap", keep=every_other_of_five, control_loop=bad)
     r = gate_session(path)
@@ -224,8 +241,12 @@ def test_a_camera_that_fell_behind_while_the_loop_skipped_a_few_ticks_is_named_n
     ticks alone met the rate, so the finding names the camera."""
     n = 180
     keep = lambda k: k % 10 != 0  # noqa: E731
-    path, ep = record_loop(tmp_path / "cam-behind.mcap", keep=keep, cam_keep=every_other_of_five,
-                           control_loop={"ticks": 162, "skipped": 18})
+    path, ep = record_loop(
+        tmp_path / "cam-behind.mcap",
+        keep=keep,
+        cam_keep=every_other_of_five,
+        control_loop={"ticks": 162, "skipped": 18},
+    )
     r = gate_session(path)
     fs = rate_findings(r)
     assert [f.stream for f in fs] == ["/camera/cam/image/compressed"], r.render()

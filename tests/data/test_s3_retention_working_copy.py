@@ -4,6 +4,7 @@ A station run keeps its session file at ``<home>/sessions/<file>`` and stores th
 the same key. When retention deletes the blob it removes the working copy too, but only while it holds the bytes
 the session recorded. Each test failed on 400b1db (main) unless its docstring says it is a guard.
 """
+
 import shutil
 import time
 from pathlib import Path
@@ -63,8 +64,14 @@ def test_a_kept_session_keeps_its_working_copy(world):
     from rplat.schema import DatasetRevision
 
     ses, copy = station_session(world, "a")
-    world.platform.meta.put(DatasetRevision(workspace_id=ses.workspace_id, name="r", task_id=world.task,
-                                            episode_ids=(world.index.episodes(ses.id)[0].id,)))
+    world.platform.meta.put(
+        DatasetRevision(
+            workspace_id=ses.workspace_id,
+            name="r",
+            task_id=world.task,
+            episode_ids=(world.index.episodes(ses.id)[0].id,),
+        )
+    )
     p = retention.apply(world.ds, RULE, now_ns=NOW)
     assert verdict(p, ses.id).reason == "has_dependents" and copy.exists() and world.ds.blob.exists(ses.raw_log_key)
 
@@ -188,6 +195,7 @@ def test_a_crash_at_each_step_of_the_claim_loses_no_file_and_recovery_finishes(w
             if ".retiring-" in path.name:
                 raise SystemExit("probe: the run dies after the claim")
             return real(path)
+
         monkeypatch.setattr(session, "sha256_and_state", die)
     else:
         real_link = os.link
@@ -195,6 +203,7 @@ def test_a_crash_at_each_step_of_the_claim_loses_no_file_and_recovery_finishes(w
         def link_then_die(a, b):
             real_link(a, b)
             raise SystemExit("probe: the run dies after the put back")
+
         monkeypatch.setattr(os, "link", link_then_die)
     with pytest.raises(SystemExit):
         retention.apply(world.ds, RULE, now_ns=NOW)
@@ -248,8 +257,9 @@ def test_recovery_never_removes_a_put_back_claim_when_the_name_is_replaced_meanw
     monkeypatch.setattr(os.path, "samefile", same_then_replace)
     retention.recover(world.ds)
     assert fired and copy.read_bytes() == b"newer session"
-    assert any(q.is_file() and q.read_bytes() == other for q in copy.parent.iterdir()), \
+    assert any(q.is_file() and q.read_bytes() == other for q in copy.parent.iterdir()), (
         "DATA LOSS: the put back bytes were removed after the name was replaced"
+    )
 
 
 def test_a_claim_like_file_a_run_did_not_make_is_never_moved_onto_a_session_name(world):
@@ -261,8 +271,14 @@ def test_a_claim_like_file_a_run_did_not_make_is_never_moved_onto_a_session_name
 
     ses, copy = station_session(world, "a")
     keep, real = station_session(world, f".{copy.name}.retiring-real")
-    world.platform.meta.put(DatasetRevision(workspace_id=keep.workspace_id, name="keep", task_id=world.task,
-                                            episode_ids=(world.index.episodes(keep.id)[0].id,)))
+    world.platform.meta.put(
+        DatasetRevision(
+            workspace_id=keep.workspace_id,
+            name="keep",
+            task_id=world.task,
+            episode_ids=(world.index.episodes(keep.id)[0].id,),
+        )
+    )
     placed = copy.with_name(f".{copy.name}.retiring-{'0' * 32}")
     placed.write_bytes(b"hand placed")
     data = real.read_bytes()
@@ -301,6 +317,7 @@ def test_a_claim_written_after_it_was_hashed_is_never_removed(world, monkeypatch
                     f.write(b"X")
                 wrote.append(path)
             return got
+
         return hash_then_write
 
     for name in ("sha256_and_state", "sha256_file"):  # whichever the claim is hashed with

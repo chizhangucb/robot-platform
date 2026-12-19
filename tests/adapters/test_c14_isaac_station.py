@@ -1,6 +1,7 @@
 """C14 acceptance on the fake Isaac server: the sim6 task runs on the Isaac path with config changes only, its
 results sit next to MuJoCo's for the same seeds and policy, a slow link never changes them, every command goes
 through System 0, and a dropped link ends the episode with a named reason and leaves the arm held."""
+
 import json
 import threading
 
@@ -33,8 +34,15 @@ def _stations():
 
 
 def run(platform, config, **kw):
-    kw = {"episodes": 1, "episode_s": 1.0, "sim_time": True, "threaded": False, "seed": 0, "policy_name": "scripted",
-          **kw}
+    kw = {
+        "episodes": 1,
+        "episode_s": 1.0,
+        "sim_time": True,
+        "threaded": False,
+        "seed": 0,
+        "policy_name": "scripted",
+        **kw,
+    }
     return run_sim_session(platform, load_wiring(STATIONS / config), workspace_id=WS, allow_fakes=True, **kw)
 
 
@@ -106,7 +114,7 @@ def test_every_command_and_reset_goes_through_system0(tmp_path, monkeypatch):
     # one reset per connection (enrolment, the health check, the run: each puts the cell where its mirror stands)
     # plus one per scene reset System 0 recorded; nothing else moved the cell
     assert len(scene_resets) == 2 and len(resets) == len(builds) + len(scene_resets)
-    assert all(list(a[0]) == list(resets[0][0]) for a in resets[:len(builds)])
+    assert all(list(a[0]) == list(resets[0][0]) for a in resets[: len(builds)])
 
 
 def test_a_dropped_link_ends_the_episode_with_a_named_reason_and_leaves_the_arm_held(tmp_path, monkeypatch):
@@ -177,9 +185,24 @@ def cli_home(tmp_path, monkeypatch):
 def test_rplat_run_on_the_isaac_station_by_config(cli_home, monkeypatch):
     with fake_server() as srv:
         monkeypatch.setenv(ENV, srv.address)
-        r = CliRunner().invoke(build_app(), ["run", "--station", "sim6", "--config", str(STATIONS / "sim6-isaac.yaml"),
-                                             "--policy", "scripted", "-n", "2", "--episode-s", "0.3", "--sim-time",
-                                             "--json"])
+        r = CliRunner().invoke(
+            build_app(),
+            [
+                "run",
+                "--station",
+                "sim6",
+                "--config",
+                str(STATIONS / "sim6-isaac.yaml"),
+                "--policy",
+                "scripted",
+                "-n",
+                "2",
+                "--episode-s",
+                "0.3",
+                "--sim-time",
+                "--json",
+            ],
+        )
     assert r.exit_code == 0, r.output
     out = json.loads(r.output)
     assert len(out["episodes"]) == 2 and all(e["end_reason"] == "finished" for e in out["episodes"])
@@ -187,16 +210,38 @@ def test_rplat_run_on_the_isaac_station_by_config(cli_home, monkeypatch):
 
 def test_rplat_run_without_a_server_address_names_it(cli_home, monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    r = CliRunner().invoke(build_app(), ["run", "--station", "sim6", "--config", str(STATIONS / "sim6-isaac.yaml"),
-                                         "--policy", "scripted", "--sim-time"])
+    r = CliRunner().invoke(
+        build_app(),
+        [
+            "run",
+            "--station",
+            "sim6",
+            "--config",
+            str(STATIONS / "sim6-isaac.yaml"),
+            "--policy",
+            "scripted",
+            "--sim-time",
+        ],
+    )
     assert r.exit_code == 2 and ENV in r.output
     assert not list((cli_home / "home").rglob("*.mcap"))
 
 
 def test_rplat_run_with_no_server_listening_names_where_it_looked(cli_home, monkeypatch, tmp_path):
     monkeypatch.setenv(ENV, f"unix://{tmp_path}/none.sock")
-    r = CliRunner().invoke(build_app(), ["run", "--station", "sim6", "--config", str(STATIONS / "sim6-isaac.yaml"),
-                                         "--policy", "scripted", "--sim-time"])
+    r = CliRunner().invoke(
+        build_app(),
+        [
+            "run",
+            "--station",
+            "sim6",
+            "--config",
+            str(STATIONS / "sim6-isaac.yaml"),
+            "--policy",
+            "scripted",
+            "--sim-time",
+        ],
+    )
     assert r.exit_code == 2 and "cannot reach the Isaac server at unix://" in r.output
     assert not list((cli_home / "home").rglob("*.mcap"))
 
@@ -204,7 +249,22 @@ def test_rplat_run_with_no_server_listening_names_where_it_looked(cli_home, monk
 def test_rplat_run_reports_a_dropped_link_and_exits_1(cli_home, monkeypatch):
     with fake_server(drop_at_tick=20) as srv:
         monkeypatch.setenv(ENV, srv.address)
-        r = CliRunner().invoke(build_app(), ["run", "--station", "sim6", "--config", str(STATIONS / "sim6-isaac.yaml"),
-                                             "--policy", "scripted", "-n", "2", "--episode-s", "1", "--sim-time"])
+        r = CliRunner().invoke(
+            build_app(),
+            [
+                "run",
+                "--station",
+                "sim6",
+                "--config",
+                str(STATIONS / "sim6-isaac.yaml"),
+                "--policy",
+                "scripted",
+                "-n",
+                "2",
+                "--episode-s",
+                "1",
+                "--sim-time",
+            ],
+        )
     assert r.exit_code == 1, r.output
     assert "stopped: IsaacLinkLost: the link to the Isaac server" in r.output

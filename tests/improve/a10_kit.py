@@ -1,4 +1,5 @@
 """Builds what the A10 tests share: scripted sim6 sessions, a revision with norm stats, a trained checkpoint."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -21,9 +22,15 @@ RATE = 30.0
 
 
 def recipe_dict(**over: Any) -> dict[str, Any]:
-    d = {"name": "bc-test", "trainer": "bc", "policy": "bc_mlp", "compute": "local", "max_seconds": 120,
-         "execution": {"horizon": 10, "steps_per_call": 5},
-         "train": {"seed": 0, "steps": 150, "batch_size": 64, "lr": 0.003, "hidden": [32, 32]}}
+    d = {
+        "name": "bc-test",
+        "trainer": "bc",
+        "policy": "bc_mlp",
+        "compute": "local",
+        "max_seconds": 120,
+        "execution": {"horizon": 10, "steps_per_call": 5},
+        "train": {"seed": 0, "steps": 150, "batch_size": 64, "lr": 0.003, "hidden": [32, 32]},
+    }
     for k, v in over.items():
         if k in ("horizon", "steps_per_call"):
             d["execution"][k] = v
@@ -38,13 +45,29 @@ def recipe(**over: Any) -> TrainRecipe:
     return TrainRecipe.from_dict(recipe_dict(**over))
 
 
-def record(platform: Platform, *, sessions: int, per_session: int, episode_s: float = 2.0, seed0: int = 0,
-           threaded: bool = False) -> list[Any]:
+def record(
+    platform: Platform,
+    *,
+    sessions: int,
+    per_session: int,
+    episode_s: float = 2.0,
+    seed0: int = 0,
+    threaded: bool = False,
+) -> list[Any]:
     out = []
     for k in range(sessions):
-        r = run_sim_session(platform, SimWiring(control_hz=RATE), episodes=per_session, workspace_id=WS,
-                            allow_fakes=True, sim_time=True, threaded=threaded, seed=seed0 + k * per_session,
-                            episode_s=episode_s, policy_name="scripted")
+        r = run_sim_session(
+            platform,
+            SimWiring(control_hz=RATE),
+            episodes=per_session,
+            workspace_id=WS,
+            allow_fakes=True,
+            sim_time=True,
+            threaded=threaded,
+            seed=seed0 + k * per_session,
+            episode_s=episode_s,
+            policy_name="scripted",
+        )
         assert r.stopped is None, r.stopped
         out.append(r)
     return out
@@ -54,8 +77,15 @@ def datasets(platform: Platform) -> Datasets:
     return Datasets.from_platform(platform, index=Index(platform.home / "index"))
 
 
-def build_revision(platform: Platform, session_ids: Sequence[str], *, name: str = "a10", steps: Sequence[dict] | None = None,
-                   held_out: dict | None = None, member: str | None = None):
+def build_revision(
+    platform: Platform,
+    session_ids: Sequence[str],
+    *,
+    name: str = "a10",
+    steps: Sequence[dict] | None = None,
+    held_out: dict | None = None,
+    member: str | None = None,
+):
     task = ensure_task(platform.meta, WS)
     steps = list(steps) if steps is not None else [{"step": "integrity"}, {"step": "curate"}, {"step": "stats"}]
     d = {"name": name, "task": task.id, "sessions": list(session_ids), "steps": steps}
@@ -98,8 +128,17 @@ class Rig:
     start: list
 
 
-def loop_rig(dirpath: Path, policy: Any, checkpoint: Any, *, rate: float = RATE, steps_per_call: int | None = None,
-             episode_s: float = 1.0, sim_latency_s: Any = 0.0, sensors: bool = False) -> Rig:
+def loop_rig(
+    dirpath: Path,
+    policy: Any,
+    checkpoint: Any,
+    *,
+    rate: float = RATE,
+    steps_per_call: int | None = None,
+    episode_s: float = 1.0,
+    sim_latency_s: Any = 0.0,
+    sensors: bool = False,
+) -> Rig:
     """A ``ControlLoop`` on a fresh sim6 arm in sim time (inline calls), recording to a new session file."""
     from rplat import slots
     from rplat.adapters.robot.sim6 import HOME
@@ -119,17 +158,41 @@ def loop_rig(dirpath: Path, policy: Any, checkpoint: Any, *, rate: float = RATE,
     limits = limits_from_profile(profile, robot.equipment())
     path = Path(dirpath) / f"{new_id('ses')}.mcap"
     ses = new_id("ses")
-    meta = SessionMeta(session_id=ses, workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
-                       snapshot_digest="0" * 64, mode="sim", planner_adapter="none",
-                       started_at_ns=clock.mono_ns() + clock.offset_ns)
+    meta = SessionMeta(
+        session_id=ses,
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        planner_adapter="none",
+        started_at_ns=clock.mono_ns() + clock.offset_ns,
+    )
     writer = SessionWriter(path, meta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
     holder: dict[str, Any] = {}
-    s0 = System0(robot, limits, station_id=meta.station_id, workspace_id=WS, session_id=ses, clock_ns=clock.mono_ns,
-                 on_event=lambda e: holder["l"].on_system0_event(e) if "l" in holder else None)
+    s0 = System0(
+        robot,
+        limits,
+        station_id=meta.station_id,
+        workspace_id=WS,
+        session_id=ses,
+        clock_ns=clock.mono_ns,
+        on_event=lambda e: holder["l"].on_system0_event(e) if "l" in holder else None,
+    )
     spc = steps_per_call if steps_per_call is not None else checkpoint.execution.steps_per_call
-    loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=profile,
-                       settings=LoopSettings(rate_hz=rate, steps_per_call=spc, episode_s=episode_s),
-                       clock=clock, checkpoint=checkpoint, sensors=sens, threaded=False, sim_latency_s=sim_latency_s)
+    loop = ControlLoop(
+        robot=robot,
+        system0=s0,
+        policy=policy,
+        writer=writer,
+        profile=profile,
+        settings=LoopSettings(rate_hz=rate, steps_per_call=spc, episode_s=episode_s),
+        clock=clock,
+        checkpoint=checkpoint,
+        sensors=sens,
+        threaded=False,
+        sim_latency_s=sim_latency_s,
+    )
     holder["l"] = loop
     start = list(HOME)
     return Rig(loop, robot, s0, writer, path, clock, start)

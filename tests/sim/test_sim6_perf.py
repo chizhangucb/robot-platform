@@ -3,6 +3,7 @@
 Fails below 5 times real time with rendering off, and below real time with three cameras on (all three cameras
 rendered at the 30 Hz camera rate while the arm runs at 50 Hz through System 0). Run with -s to see the numbers.
 """
+
 import time
 
 import numpy as np

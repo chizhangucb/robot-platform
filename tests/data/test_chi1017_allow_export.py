@@ -7,6 +7,7 @@ plain local home the local owner. Who and when is recorded on the label row and 
 and a withdrawal show in `rplat data audit` and `rplat data lineage`. A withdrawal is a recorded row, never a delete:
 the latest decision per format wins, and the next export is refused.
 """
+
 import json
 import re
 
@@ -58,8 +59,11 @@ def export(world, tmp_path, name, fmt="lerobot"):
 
 
 def export_rows(world, eid):
-    return [r for r in world.index.rows("label") if r["episode_id"] == eid
-            and r["key"] in ("allowed_export", EXPORT_WITHDRAWN)]
+    return [
+        r
+        for r in world.index.rows("label")
+        if r["episode_id"] == eid and r["key"] in ("allowed_export", EXPORT_WITHDRAWN)
+    ]
 
 
 # ---------------------------------------------------------------- the gap: the CLI alone can now export
@@ -74,16 +78,28 @@ def test_the_cli_alone_allows_an_export_and_records_who_and_when(home, tmp_path)
     assert code == 0, out
     (owner,) = owners(world.platform.meta)
     d = json.loads(out)
-    assert d == {"format": "lerobot", "action": "allowed", "member_id": owner.id, "local_owner": True,
-                 "episodes": [eid], "revise_again": [eid], "revisions": d["revisions"],  # the revisions made before
-                 "rerun_recipe_of": []}  # none holds a derived copy (CHI-1031)
+    assert d == {
+        "format": "lerobot",
+        "action": "allowed",
+        "member_id": owner.id,
+        "local_owner": True,
+        "episodes": [eid],
+        "revise_again": [eid],
+        "revisions": d["revisions"],  # the revisions made before
+        "rerun_recipe_of": [],
+    }  # none holds a derived copy (CHI-1031)
     assert len(d["revisions"]) == 2  # the recipe's select revision and its curate step
     (row,) = export_rows(world, eid)
     assert row["key"] == "allowed_export" and row["value"] == "lerobot" and row["member_id"] == owner.id
     assert isinstance(row["time_ns"], int) and row["time_ns"] > 0
     (ev,) = world.platform.meta.find(Event, type=EXPORT_DECIDED, episode_id=eid)
-    assert dict(ev.data) == {"episode_id": eid, "format": "lerobot", "action": "allowed", "member_id": owner.id,
-                             "time_ns": row["time_ns"]}
+    assert dict(ev.data) == {
+        "episode_id": eid,
+        "format": "lerobot",
+        "action": "allowed",
+        "member_id": owner.id,
+        "time_ns": row["time_ns"],
+    }
     world.ds.refresh()
     code, out = export(world, tmp_path, "after")  # revised again, as the command said
     assert code == 0 and (tmp_path / "after/meta/info.json").is_file(), out
@@ -97,7 +113,9 @@ def test_the_grant_says_when_an_older_revision_must_be_revised_again(home, tmp_p
     code, out = run("data", "allow-export", eid, "lerobot")
     assert code == 0 and "`rplat data revise` again with these episodes rewrites it" in out, out
     code, out = run("export", "lerobot", old.id, "--out", str(tmp_path / "old"), "--raw-dir", str(home))
-    assert code == 1 and "does not allow a lerobot export in the meta" in out and "then run rplat data revise again" in out, out
+    assert (
+        code == 1 and "does not allow a lerobot export in the meta" in out and "then run rplat data revise again" in out
+    ), out
 
 
 def test_a_session_id_allows_every_episode_of_it(home):
@@ -120,12 +138,22 @@ def test_a_withdrawal_is_recorded_and_refuses_the_next_export(home, tmp_path):
     assert code == 0, out
     assert json.loads(out)["action"] == "withdrawn"
     rows = export_rows(world, eid)
-    assert [(r["key"], r["value"]) for r in rows] == [("allowed_export", "lerobot"), ("allowed_export", "gr00t"),
-                                                       (EXPORT_WITHDRAWN, "lerobot")]  # history kept
+    assert [(r["key"], r["value"]) for r in rows] == [
+        ("allowed_export", "lerobot"),
+        ("allowed_export", "gr00t"),
+        (EXPORT_WITHDRAWN, "lerobot"),
+    ]  # history kept
     world.ds.refresh()
     assert world.index.episode(eid).allowed_exports == ("gr00t",)  # only the withdrawn format goes
-    code, out = run("export", "lerobot", world.revise([{"step": "curate"}]).revision.id, "--out",
-                    str(tmp_path / "no"), "--raw-dir", str(home))
+    code, out = run(
+        "export",
+        "lerobot",
+        world.revise([{"step": "curate"}]).revision.id,
+        "--out",
+        str(tmp_path / "no"),
+        "--raw-dir",
+        str(home),
+    )
     assert code == 1 and "lerobot export was withdrawn in the index" in out and not (tmp_path / "no").exists()
     assert export(world, tmp_path, "g", fmt="gr00t")[0] == 0  # the other format still exports
 
@@ -156,16 +184,31 @@ def _row(world, eid, key, fmt, t):
     with world.index._locked():
         snap = world.index.snapshot(("episode", "label"))
         row = next(r for r in snap["episode"] if r["episode_id"] == eid)
-        world.index._commit({"label": [*snap["label"], {
-            "workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": eid, "key": key,
-            "value": fmt, "member_id": None, "time_ns": t}]})
+        world.index._commit(
+            {
+                "label": [
+                    *snap["label"],
+                    {
+                        "workspace_id": row["workspace_id"],
+                        "session_id": row["session_id"],
+                        "episode_id": eid,
+                        "key": key,
+                        "value": fmt,
+                        "member_id": None,
+                        "time_ns": t,
+                    },
+                ]
+            }
+        )
 
 
 def test_a_grant_and_a_withdrawal_at_the_same_time_read_as_withdrawn(home):
     """Two decisions with nothing to order them: fail closed."""
     world, (eid,) = captured(home)
-    for first, second, fmt in (("allowed_export", EXPORT_WITHDRAWN, "lerobot"),
-                               (EXPORT_WITHDRAWN, "allowed_export", "rlds")):
+    for first, second, fmt in (
+        ("allowed_export", EXPORT_WITHDRAWN, "lerobot"),
+        (EXPORT_WITHDRAWN, "allowed_export", "rlds"),
+    ):
         _row(world, eid, first, fmt, 5)
         _row(world, eid, second, fmt, 5)
     assert world.index.episode(eid).allowed_exports == ()
@@ -211,9 +254,23 @@ def test_grok_2_a_session_is_expanded_under_the_writer_lock(home, monkeypatch):
             snap = world.index.snapshot(("episode", "label"))
             ep = next(r for r in snap["episode"] if r["episode_id"] == ids[0])
             ep["session_id"] = sid
-            world.index._commit({"episode": snap["episode"], "label": [*snap["label"], {
-                "workspace_id": LOCAL, "session_id": sid, "episode_id": ids[0], "key": "allowed_export",
-                "value": "lerobot", "member_id": None, "time_ns": 1}]})
+            world.index._commit(
+                {
+                    "episode": snap["episode"],
+                    "label": [
+                        *snap["label"],
+                        {
+                            "workspace_id": LOCAL,
+                            "session_id": sid,
+                            "episode_id": ids[0],
+                            "key": "allowed_export",
+                            "value": "lerobot",
+                            "member_id": None,
+                            "time_ns": 1,
+                        },
+                    ],
+                }
+            )
         late.append(ids[0])
 
     monkeypatch.setattr(cli, "_check_decider", check_then_add)
@@ -339,10 +396,12 @@ def _engineer(meta, ws):
     mem = derived_id("mem", ws, "test-engineer")
     if meta.try_get(Workspace, ws) is None:
         meta.put(Workspace(id=ws, workspace_id=ws, name="test workspace"))
-    meta.put(Member(id=mem, workspace_id=ws, kind="person", display_name="eng@example.com",
-                    login_subject="test-engineer"))
-    meta.put(Role(id=derived_id("role", mem, "engineer"), workspace_id=ws, member_id=mem, name="engineer",
-                  granted_by=mem))
+    meta.put(
+        Member(id=mem, workspace_id=ws, kind="person", display_name="eng@example.com", login_subject="test-engineer")
+    )
+    meta.put(
+        Role(id=derived_id("role", mem, "engineer"), workspace_id=ws, member_id=mem, name="engineer", granted_by=mem)
+    )
     return mem
 
 
@@ -427,8 +486,17 @@ def test_r1_1_a_withdrawal_holds_when_the_export_reads_an_empty_index(home, tmp_
     world, eid, rev = _grant_revise_withdraw(home)
     assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
     (tmp_path / "empty-index").mkdir()
-    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "out"), "--raw-dir", str(home),
-                    "--index", str(tmp_path / "empty-index"))
+    code, out = run(
+        "export",
+        "lerobot",
+        rev.id,
+        "--out",
+        str(tmp_path / "out"),
+        "--raw-dir",
+        str(home),
+        "--index",
+        str(tmp_path / "empty-index"),
+    )
     assert code == 1 and eid in out and "withdrawn" in out and "meta store" in out, out
     assert not (tmp_path / "out").exists()
 
@@ -439,8 +507,17 @@ def test_r1_1_a_withdrawal_holds_when_the_export_reads_an_index_copied_before_it
     world, eid, rev = _grant_revise_withdraw(home)
     shutil.copytree(world.index.root, tmp_path / "old-index")  # still says allowed
     assert run("data", "allow-export", "--withdraw", eid, "lerobot")[0] == 0
-    code, out = run("export", "lerobot", rev.id, "--out", str(tmp_path / "out"), "--raw-dir", str(home),
-                    "--index", str(tmp_path / "old-index"))
+    code, out = run(
+        "export",
+        "lerobot",
+        rev.id,
+        "--out",
+        str(tmp_path / "out"),
+        "--raw-dir",
+        str(home),
+        "--index",
+        str(tmp_path / "old-index"),
+    )
     assert code == 1 and "withdrawn" in out and not (tmp_path / "out").exists(), out
 
 
@@ -469,8 +546,15 @@ def test_r1_1_an_export_decision_record_that_does_not_check_out_refuses_by_name(
     world, (eid,) = captured(home)
     assert run("data", "allow-export", eid, "lerobot")[0] == 0
     forged = derived_id("ev", "forged")  # an id its content does not derive: no record decide_export wrote
-    world.platform.meta.put(Event(id=forged, workspace_id=LOCAL, type=EXPORT_DECIDED, episode_id=eid,
-                                  data={"episode_id": eid, "format": "lerobot", "action": "allowed"}))
+    world.platform.meta.put(
+        Event(
+            id=forged,
+            workspace_id=LOCAL,
+            type=EXPORT_DECIDED,
+            episode_id=eid,
+            data={"episode_id": eid, "format": "lerobot", "action": "allowed"},
+        )
+    )
     world.ds.refresh()
     d = export_decision(world.ds, eid, "lerobot")
     assert not d["allowed"] and forged in d["reason"], d
@@ -485,15 +569,20 @@ def _set_rights(world, eid, **rights):
         for row in snap["episode"]:
             if row["episode_id"] == eid:
                 ep = Episode.model_validate_json(row["record_json"])
-                row["record_json"] = ep.model_copy(update={"rights": ep.rights.model_copy(update=rights)}).model_dump_json()
+                row["record_json"] = ep.model_copy(
+                    update={"rights": ep.rights.model_copy(update=rights)}
+                ).model_dump_json()
         world.index._commit({"episode": snap["episode"]})
 
 
-@pytest.mark.parametrize(("rights", "fmt", "why"), [
-    ({"restrictions": ("no_export",)}, "rlds", "rights restrict exports (no_export)"),
-    ({"restrictions": ("no_export:lerobot",)}, "lerobot", "rights restrict exports (no_export:lerobot)"),
-    ({"provenance": "unknown"}, "lerobot", "rights are unknown (provenance is 'unknown')"),
-])
+@pytest.mark.parametrize(
+    ("rights", "fmt", "why"),
+    [
+        ({"restrictions": ("no_export",)}, "rlds", "rights restrict exports (no_export)"),
+        ({"restrictions": ("no_export:lerobot",)}, "lerobot", "rights restrict exports (no_export:lerobot)"),
+        ({"provenance": "unknown"}, "lerobot", "rights are unknown (provenance is 'unknown')"),
+    ],
+)
 def test_r1_2_a_grant_is_refused_by_the_exporters_own_rights_rule(home, rights, fmt, why):
     world, (eid,) = captured(home)
     _set_rights(world, eid, **rights)

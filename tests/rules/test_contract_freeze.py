@@ -12,6 +12,7 @@ Three surfaces are frozen, each with a version in the code and a fingerprint in 
 A change to any of them fails here until it bumps that version and records the new fingerprint with the ADR that
 decided it. Print the current fingerprints with ``uv run python tests/rules/test_contract_freeze.py``.
 """
+
 from __future__ import annotations
 
 import dataclasses
@@ -73,8 +74,11 @@ def _factory(make: Any) -> str:
 
 
 def _dataclass(cls: type) -> dict[str, Any]:
-    return {"fields": [[f.name, str(f.type), _default(f)] for f in dataclasses.fields(cls)],
-            "frozen": cls.__dataclass_params__.frozen, "methods": _methods(cls)}
+    return {
+        "fields": [[f.name, str(f.type), _default(f)] for f in dataclasses.fields(cls)],
+        "frozen": cls.__dataclass_params__.frozen,
+        "methods": _methods(cls),
+    }
 
 
 _VALUES = frozenset({"default", "examples", "const", "enum"})  # schema keys whose value is data, kept whole
@@ -87,10 +91,17 @@ def _strip_descriptions(node: Any) -> Any:
     ``description`` (under ``properties``) and anything inside a default, example, const or enum value stay.
     """
     if isinstance(node, dict):
-        return {k: (v if k in _VALUES else
-                    {n: _strip_descriptions(s) for n, s in v.items()} if k == "properties" and isinstance(v, dict)
-                    else _strip_descriptions(v))
-                for k, v in node.items() if not (k == "description" and isinstance(v, str))}
+        return {
+            k: (
+                v
+                if k in _VALUES
+                else {n: _strip_descriptions(s) for n, s in v.items()}
+                if k == "properties" and isinstance(v, dict)
+                else _strip_descriptions(v)
+            )
+            for k, v in node.items()
+            if not (k == "description" and isinstance(v, str))
+        }
     if isinstance(node, list):
         return [_strip_descriptions(v) for v in node]
     return node
@@ -116,11 +127,14 @@ def schema_models() -> dict[str, type]:
 
 
 def _model(cls: Any) -> dict[str, Any]:
-    return {"schema": _strip_descriptions(cls.model_json_schema(mode="validation")),
-            "write_once": bool(cls.model_config.get("frozen")),
-            "frozen_fields": sorted(n for n, f in cls.model_fields.items() if f.frozen),
-            "factory_defaults": {n: _factory(f.default_factory) for n, f in cls.model_fields.items()
-                                 if f.default_factory is not None}}
+    return {
+        "schema": _strip_descriptions(cls.model_json_schema(mode="validation")),
+        "write_once": bool(cls.model_config.get("frozen")),
+        "frozen_fields": sorted(n for n, f in cls.model_fields.items() if f.frozen),
+        "factory_defaults": {
+            n: _factory(f.default_factory) for n, f in cls.model_fields.items() if f.default_factory is not None
+        },
+    }
 
 
 def schema_surface() -> dict[str, Any]:
@@ -129,14 +143,23 @@ def schema_surface() -> dict[str, Any]:
 
     words = {n: sorted(v) for n, v in vars(vocab).items() if n.isupper() and isinstance(v, (frozenset, dict))}
     # which fields never change and what a default factory gives: neither is in the JSON schema, so listed here
-    fixed = {c.record_kind(): {"write_once": bool(c.model_config.get("frozen")),
-                               "frozen_fields": sorted(n for n, f in c.model_fields.items() if f.frozen),
-                               "factory_defaults": {n: _factory(f.default_factory) for n, f in c.model_fields.items()
-                                                    if f.default_factory is not None}}
-             for c in [*schema.ALL_RECORDS, *schema.FRAME_MODELS]}
-    return {"records": _strip_descriptions(schema.all_json_schemas()), "fixed": fixed,
-            "models": {k: _model(c) for k, c in sorted(schema_models().items())}, "prefixes": schema.PREFIXES,
-            "words": words}
+    fixed = {
+        c.record_kind(): {
+            "write_once": bool(c.model_config.get("frozen")),
+            "frozen_fields": sorted(n for n, f in c.model_fields.items() if f.frozen),
+            "factory_defaults": {
+                n: _factory(f.default_factory) for n, f in c.model_fields.items() if f.default_factory is not None
+            },
+        }
+        for c in [*schema.ALL_RECORDS, *schema.FRAME_MODELS]
+    }
+    return {
+        "records": _strip_descriptions(schema.all_json_schemas()),
+        "fixed": fixed,
+        "models": {k: _model(c) for k, c in sorted(schema_models().items())},
+        "prefixes": schema.PREFIXES,
+        "words": words,
+    }
 
 
 def slots_surface() -> dict[str, Any]:
@@ -146,33 +169,49 @@ def slots_surface() -> dict[str, Any]:
     ifaces = {}
     for name, iface in slots.INTERFACES.items():
         ifaces[name] = {
-            "class": iface.__name__, "methods": _methods(iface),
+            "class": iface.__name__,
+            "methods": _methods(iface),
             "abstract": sorted(getattr(iface, "__abstractmethods__", ())),
             "known_capabilities": sorted(iface.KNOWN_CAPABILITIES),
             "capability_methods": {k: list(v) for k, v in sorted(iface.CAPABILITY_METHODS.items())},
-            "flag_only": sorted(iface.FLAG_ONLY_CAPABILITIES), "required_methods": list(iface.REQUIRED_METHODS),
+            "flag_only": sorted(iface.FLAG_ONLY_CAPABILITIES),
+            "required_methods": list(iface.REQUIRED_METHODS),
             "motor_writes": list(motor_write_methods(iface)),
         }
-    values = {n: _dataclass(getattr(slots, n)) for n in sorted(slots.__all__)
-              if dataclasses.is_dataclass(getattr(slots, n))}
-    return {"slots": slots.SLOTS, "interfaces": ifaces, "adapter_base": _methods(slots.Adapter), "values": values,
-            "registry": {n: _sig(getattr(slots, n)) for n in ("create", "get", "adapters", "register", "discover")}}
+    values = {
+        n: _dataclass(getattr(slots, n)) for n in sorted(slots.__all__) if dataclasses.is_dataclass(getattr(slots, n))
+    }
+    return {
+        "slots": slots.SLOTS,
+        "interfaces": ifaces,
+        "adapter_base": _methods(slots.Adapter),
+        "values": values,
+        "registry": {n: _sig(getattr(slots, n)) for n in ("create", "get", "adapters", "register", "discover")},
+    }
 
 
 def system0_surface() -> dict[str, Any]:
     from rplat import safety
 
     return {
-        "System0": _methods(safety.System0), "Step": _dataclass(safety.Step),
+        "System0": _methods(safety.System0),
+        "Step": _dataclass(safety.Step),
         "SafetyLimits": _dataclass(safety.SafetyLimits),
-        "errors": {n: [b.__name__ for b in getattr(safety, n).__mro__[1:3]]
-                   for n in ("SafetyError", "SafetyPartMissing", "StopLatched", "NotStarted", "GateRefused",
-                             "NotAtSafePose")},
-        "station": {n: _sig(getattr(safety, n)) for n in ("station_parts", "station_latch", "forget_station",
-                                                           "reset_stations", "token_problems")},
+        "errors": {
+            n: [b.__name__ for b in getattr(safety, n).__mro__[1:3]]
+            for n in ("SafetyError", "SafetyPartMissing", "StopLatched", "NotStarted", "GateRefused", "NotAtSafePose")
+        },
+        "station": {
+            n: _sig(getattr(safety, n))
+            for n in ("station_parts", "station_latch", "forget_station", "reset_stations", "token_problems")
+        },
         "StopLatch": _methods(safety.StopLatch),
-        "bounds": {"CLAMPS": list(safety.CLAMPS), "MAX_POSE_AGE_S": safety.MAX_POSE_AGE_S,
-                   "MAX_WATCHDOG_S": safety.MAX_WATCHDOG_S, "MAX_TOKEN_LIFETIME_NS": safety.MAX_TOKEN_LIFETIME_NS},
+        "bounds": {
+            "CLAMPS": list(safety.CLAMPS),
+            "MAX_POSE_AGE_S": safety.MAX_POSE_AGE_S,
+            "MAX_WATCHDOG_S": safety.MAX_WATCHDOG_S,
+            "MAX_TOKEN_LIFETIME_NS": safety.MAX_TOKEN_LIFETIME_NS,
+        },
     }
 
 
@@ -194,11 +233,14 @@ def test_every_frozen_surface_matches_its_recorded_version():
     frozen = _frozen()
     for surface, (version, digest) in current().items():
         entry = frozen[surface].get(str(version))
-        assert entry is not None, (f"{surface} version {version} has no entry in {FROZEN.name}: record its "
-                                   f"fingerprint and the ADR that decided it")
+        assert entry is not None, (
+            f"{surface} version {version} has no entry in {FROZEN.name}: record its "
+            f"fingerprint and the ADR that decided it"
+        )
         assert entry["sha256"] == digest, (
             f"the frozen {surface} contract changed without a version bump. A change after the freeze needs a new "
-            f"ADR and a version bump (ADR 0010); then add version {version + 1} with sha256 {digest}")
+            f"ADR and a version bump (ADR 0010); then add version {version + 1} with sha256 {digest}"
+        )
 
 
 def test_every_version_names_an_adr_that_exists():
@@ -234,12 +276,14 @@ def test_adr_0010_names_the_version_the_code_runs_and_its_adr():
     code runs and the ADR ``frozen_contracts.json`` records for it."""
     frozen, rows = _frozen(), adr_0010_rows()
     for surface, (version, _) in current().items():
-        assert rows[surface][0][0] == version, (f"ADR 0010's {ROWS[surface]!r} row names version "
-                                                f"{rows[surface][0][0]}; the code runs {version}")
+        assert rows[surface][0][0] == version, (
+            f"ADR 0010's {ROWS[surface]!r} row names version {rows[surface][0][0]}; the code runs {version}"
+        )
         for v, number in rows[surface]:
             assert str(v) in frozen[surface], f"ADR 0010 names {surface} v{v}; {FROZEN.name} has no such version"
             assert _adr_number(frozen[surface][str(v)]["adr"]) == number, (
-                f"ADR 0010 names ADR {number} for {surface} v{v}; {FROZEN.name} names {frozen[surface][str(v)]['adr']}")
+                f"ADR 0010 names ADR {number} for {surface} v{v}; {FROZEN.name} names {frozen[surface][str(v)]['adr']}"
+            )
 
 
 def test_every_system0_version_names_an_adr_that_amends_adr_0010():
@@ -352,11 +396,20 @@ def test_a_default_holding_a_description_key_still_counts(monkeypatch):
     finally:
         monkeypatch.undo()
         DeviceBinding.model_rebuild(force=True)
-    assert _strip_descriptions({"description": "x", "default": {"description": "kept"},
-                                "examples": [{"description": "kept"}], "const": {"description": "kept"},
-                                "properties": {"description": {"type": "string", "description": "x"}}}) == {
-        "default": {"description": "kept"}, "examples": [{"description": "kept"}],
-        "const": {"description": "kept"}, "properties": {"description": {"type": "string"}}}
+    assert _strip_descriptions(
+        {
+            "description": "x",
+            "default": {"description": "kept"},
+            "examples": [{"description": "kept"}],
+            "const": {"description": "kept"},
+            "properties": {"description": {"type": "string", "description": "x"}},
+        }
+    ) == {
+        "default": {"description": "kept"},
+        "examples": [{"description": "kept"}],
+        "const": {"description": "kept"},
+        "properties": {"description": {"type": "string"}},
+    }
 
 
 def test_a_new_record_field_blocks(monkeypatch):
@@ -381,9 +434,13 @@ def test_a_changed_default_factory_on_a_slot_value_blocks(monkeypatch):
     from rplat import slots
 
     original = slots.PlanStep
-    namespace = {"__annotations__": original.__annotations__, "__module__": original.__module__,
-                 "__doc__": original.__doc__, "args": dataclasses.field(default_factory=lambda: {"unexpected": 1}),
-                 "note": ""}
+    namespace = {
+        "__annotations__": original.__annotations__,
+        "__module__": original.__module__,
+        "__doc__": original.__doc__,
+        "args": dataclasses.field(default_factory=lambda: {"unexpected": 1}),
+        "note": "",
+    }
     changed = dataclasses.dataclass(type(original.__name__, (), namespace))
     assert changed("move").args == {"unexpected": 1}
     monkeypatch.setattr(slots, "PlanStep", changed)
@@ -394,8 +451,13 @@ def test_a_changed_plain_default_on_a_slot_value_blocks(monkeypatch):
     from rplat import slots
 
     original = slots.PolicyInput
-    namespace = {"__annotations__": original.__annotations__, "__module__": original.__module__,
-                 "__doc__": original.__doc__, "instruction": "changed", "time_ns": 0}
+    namespace = {
+        "__annotations__": original.__annotations__,
+        "__module__": original.__module__,
+        "__doc__": original.__doc__,
+        "instruction": "changed",
+        "time_ns": 0,
+    }
     changed = dataclasses.dataclass(frozen=True)(type(original.__name__, (), namespace))
     assert changed({}).instruction == "changed"
     monkeypatch.setattr(slots, "PolicyInput", changed)
@@ -476,11 +538,22 @@ def test_every_schema_model_is_in_the_fingerprint():
     from rplat import schema
 
     covered = set(schema_surface()["models"])
-    found = {f"{c.__module__}.{c.__qualname__}" for c in vars(schema).values()
-             if isinstance(c, type) and issubclass(c, pydantic.BaseModel)}
+    found = {
+        f"{c.__module__}.{c.__qualname__}"
+        for c in vars(schema).values()
+        if isinstance(c, type) and issubclass(c, pydantic.BaseModel)
+    }
     assert found and found <= covered, sorted(found - covered)
-    for name in ("ActionChunk", "PredictedStates", "PredictedFrame", "ObservationPart", "ActionPart",
-                 "InitialCondition", "TrialSpec", "Frame"):
+    for name in (
+        "ActionChunk",
+        "PredictedStates",
+        "PredictedFrame",
+        "ObservationPart",
+        "ActionPart",
+        "InitialCondition",
+        "TrialSpec",
+        "Frame",
+    ):
         assert any(k.endswith("." + name) for k in covered), name
 
 
@@ -489,8 +562,7 @@ def test_a_new_field_on_the_policy_return_type_blocks(monkeypatch):
 
     from rplat.schema import actions
 
-    changed = create_model("ActionChunk", __base__=actions.ActionChunk, __module__=actions.__name__,
-                           sneaky=(str, ""))
+    changed = create_model("ActionChunk", __base__=actions.ActionChunk, __module__=actions.__name__, sneaky=(str, ""))
     monkeypatch.setattr(actions, "ActionChunk", changed)
     _blocks()
 
@@ -516,10 +588,21 @@ def test_derived_ids_match_their_known_answers():
 def test_the_snapshot_digest_matches_its_known_answer():
     from rplat.schema import DeviceBinding, StationSnapshot
 
-    arm = DeviceBinding(role="follower", kind="arm", adapter="kinematic", serial="kinematic-follower",
-                        joint_names=("a", "b"), command_space="joint_position")
-    snap = StationSnapshot(workspace_id="ws_" + "0" * 16, station_id="sta_" + "0" * 16, version=1, devices=[arm],
-                           safety_profile={"max_speed": [1.0, 1.0]})
+    arm = DeviceBinding(
+        role="follower",
+        kind="arm",
+        adapter="kinematic",
+        serial="kinematic-follower",
+        joint_names=("a", "b"),
+        command_space="joint_position",
+    )
+    snap = StationSnapshot(
+        workspace_id="ws_" + "0" * 16,
+        station_id="sta_" + "0" * 16,
+        version=1,
+        devices=[arm],
+        safety_profile={"max_speed": [1.0, 1.0]},
+    )
     assert snap.digest == snap.content_digest() == "000e6636b395247d1df3711fdfd2b339fdf71b3f799b8a8e8bd96646dd547800"
 
 

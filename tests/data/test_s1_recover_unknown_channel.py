@@ -9,6 +9,7 @@ Round 1 (PR 120): the first fix dropped the whole chunk, so a committed episode 
 overlaps them is flagged incomplete, read through the recovery or from the recovered copy alone, and one with no
 control step left is named. Those tests failed on 1744f71.
 """
+
 import json
 from collections import Counter
 
@@ -105,8 +106,10 @@ def _orphan_mid_episode(path, *, steps_in_orphan_chunk=2):
 
 
 def _flags(reader, **kw):
-    return {e.id: set(e.validity_flags) for e in build_records(reader, raw_log_key="sessions/s.mcap",
-                                                                raw_sha256="0" * 64, **kw).episodes}
+    return {
+        e.id: set(e.validity_flags)
+        for e in build_records(reader, raw_log_key="sessions/s.mcap", raw_sha256="0" * 64, **kw).episodes
+    }
 
 
 def test_an_orphan_inside_an_episode_keeps_its_other_messages_and_flags_the_episode_incomplete(tmp_path):

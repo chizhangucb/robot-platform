@@ -1,12 +1,23 @@
 """B09: system ID recovers hidden values, reports the held-out residual, fails closed."""
+
 import json
 import math
 
 import numpy as np
 import pytest
-from sysid_helpers import (HIDDEN_MASS, HIDDEN_ROLL, MASS, ROLL, make_trials, real, resigned, specs, toy,
-                           toy_blind_to_roll,
-                           toy_extra)
+from sysid_helpers import (
+    HIDDEN_MASS,
+    HIDDEN_ROLL,
+    MASS,
+    ROLL,
+    make_trials,
+    real,
+    resigned,
+    specs,
+    toy,
+    toy_blind_to_roll,
+    toy_extra,
+)
 
 from rplat.twin import gates, sysid
 from rplat.twin.scene import Scene, SceneError
@@ -18,7 +29,11 @@ TOL = 0.01
 def fit(scene, sim=toy, real_sim=toy, n=24, seed=1, noise=0.0, params=None, **kw):
     trials = make_trials(n)
     obs = real(trials, real_sim, noise=noise)
-    return identify(scene, sim, params or specs(), trials, obs, seed=seed, tolerance=kw.pop("tolerance", TOL), **kw), trials, obs
+    return (
+        identify(scene, sim, params or specs(), trials, obs, seed=seed, tolerance=kw.pop("tolerance", TOL), **kw),
+        trials,
+        obs,
+    )
 
 
 # ------------------------------------------------------------------------------- recovery and the held-out residual
@@ -35,7 +50,7 @@ def test_it_recovers_hidden_friction_and_mass_within_tolerance(sim6_scene):
 def test_the_held_out_residual_is_reported_and_is_what_the_numbers_say(sim6_scene):
     r, *_ = fit(sim6_scene, noise=0.0005)
     resid = np.array(r.heldout_predicted) - np.array(r.heldout_observed)
-    assert r.heldout_rms == pytest.approx(float(np.sqrt(np.mean(resid ** 2))))
+    assert r.heldout_rms == pytest.approx(float(np.sqrt(np.mean(resid**2))))
     assert len(r.heldout_trials) >= gates.MIN_CONTACT_SAMPLES
     assert f"held-out residual (rms, {len(r.heldout_trials)} trials): {r.heldout_rms:.4g}" in r.text()
     assert r.heldout_rms > 0  # with noise the twin is still some way off, and it says so
@@ -116,7 +131,9 @@ def test_the_split_follows_the_seed(sim6_scene):
 def test_a_held_out_set_under_the_contact_minimum_is_refused(sim6_scene):
     trials = make_trials(24)
     with pytest.raises(SysIdError, match="held-out"):
-        identify(sim6_scene, toy, specs(), trials, real(trials), seed=1, tolerance=TOL, holdout=gates.MIN_CONTACT_SAMPLES - 1)
+        identify(
+            sim6_scene, toy, specs(), trials, real(trials), seed=1, tolerance=TOL, holdout=gates.MIN_CONTACT_SAMPLES - 1
+        )
     with pytest.raises(SysIdError):
         identify(sim6_scene, toy, specs(), trials[:6], real(trials[:6]), seed=1, tolerance=TOL)
 
@@ -142,7 +159,9 @@ def test_a_good_fit_passes_the_contact_gate_on_its_held_out_trials(sim6_scene):
 
 
 def test_an_unidentifiable_parameter_is_reported_and_blocks_the_gate(sim6_scene):
-    r, *_ = fit(sim6_scene, sim=toy_blind_to_roll, real_sim=toy_blind_to_roll)  # nothing in the trials moves rolling friction
+    r, *_ = fit(
+        sim6_scene, sim=toy_blind_to_roll, real_sim=toy_blind_to_roll
+    )  # nothing in the trials moves rolling friction
     assert r.statuses[f"{ROLL}[2]"] == "unidentifiable" and r.statuses[MASS] == "ok"
     assert not r.usable and any("unidentifiable" in b for b in r.blockers)
     with pytest.raises(SysIdRefused):
@@ -176,7 +195,10 @@ def test_apply_writes_identified_values_with_a_source_naming_the_run(sim6_scene)
     assert new.values[MASS].source.tag == "identified" and new.values[MASS].source.ref == f"sysid:{r.run_id}"
     assert new.get(MASS) == pytest.approx(r.fitted[0])
     # the fitted element has its own source; the vector is only as strong as its weakest element (the unfitted two)
-    assert new.values[ROLL].element_source(2).tag == "identified" and new.values[ROLL].element_source(2).ref == f"sysid:{r.run_id}"
+    assert (
+        new.values[ROLL].element_source(2).tag == "identified"
+        and new.values[ROLL].element_source(2).ref == f"sysid:{r.run_id}"
+    )
     assert new.values[ROLL].element_source(0) == sim6_scene.values[ROLL].source
     assert new.values[ROLL].source == sim6_scene.values[ROLL].source and new.values[ROLL].source.rank == 1
     friction = new.get(ROLL)
@@ -212,7 +234,9 @@ def test_contact_check_refuses_a_scene_that_is_not_what_the_fit_makes(sim6_scene
 def test_a_scene_changed_after_apply_cannot_ride_the_old_predictions(sim6_scene):
     r, *_ = fit(sim6_scene)
     new = sysid.apply(sim6_scene, r)
-    moved = new.with_value("physics.gravity_mps2", (0.0, 0.0, -1.0), "default", "edited")  # the real rms would be far off
+    moved = new.with_value(
+        "physics.gravity_mps2", (0.0, 0.0, -1.0), "default", "edited"
+    )  # the real rms would be far off
     with pytest.raises(SysIdRefused, match="not the one"):
         sysid.contact_check(r, sim6_scene, moved)
 
@@ -240,17 +264,20 @@ def test_a_result_with_a_changed_trial_or_run_id_is_refused(sim6_scene):
         SysIdResult.from_json(json.dumps(d))
 
 
-@pytest.mark.parametrize("edit", [
-    lambda d: d.update(fitted=[0.5, d["fitted"][1]]),  # outside its bounds
-    lambda d: d.update(heldout_predicted=d["heldout_predicted"][:-1]),
-    lambda d: d.update(extra=1),
-    lambda d: d.update(tolerance=1.0),
-    lambda d: d.update(optimizer_status="1"),
-    lambda d: d.update(seed=True),
-    lambda d: d.update(heldout_observed=[None] * len(d["heldout_observed"])),
-    lambda d: d.update(std_err=[-1.0, 0.0]),
-    lambda d: d.pop("scene_digest"),
-])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda d: d.update(fitted=[0.5, d["fitted"][1]]),  # outside its bounds
+        lambda d: d.update(heldout_predicted=d["heldout_predicted"][:-1]),
+        lambda d: d.update(extra=1),
+        lambda d: d.update(tolerance=1.0),
+        lambda d: d.update(optimizer_status="1"),
+        lambda d: d.update(seed=True),
+        lambda d: d.update(heldout_observed=[None] * len(d["heldout_observed"])),
+        lambda d: d.update(std_err=[-1.0, 0.0]),
+        lambda d: d.pop("scene_digest"),
+    ],
+)
 def test_a_tampered_result_file_is_refused(sim6_scene, edit):
     r, *_ = fit(sim6_scene)
     d = json.loads(r.to_json())
@@ -288,7 +315,7 @@ def test_numpy_numbers_are_numbers(sim6_scene):
     assert r.usable
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), True, np.bool_(True), "0.1", None, 2 ** 60])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), True, np.bool_(True), "0.1", None, 2**60])
 def test_a_bad_observed_outcome_is_refused(sim6_scene, bad):
     trials = make_trials(24)
     obs = real(trials)
@@ -305,9 +332,24 @@ def test_a_bad_trial_number_is_refused(sim6_scene, bad):
         identify(sim6_scene, toy, specs(), trials, real(make_trials(24)), seed=1, tolerance=TOL)
 
 
-@pytest.mark.parametrize("kw", [{"tolerance": float("nan")}, {"tolerance": True}, {"tolerance": "0.01"}, {"tolerance": 0.0},
-                                {"tolerance": 0.06}, {"seed": True}, {"seed": -1}, {"seed": 1.5}, {"max_seconds": 301},
-                                {"max_seconds": float("nan")}, {"noise_floor": 0.0}, {"max_evals": 0}, {"holdout": 2.5}])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"tolerance": float("nan")},
+        {"tolerance": True},
+        {"tolerance": "0.01"},
+        {"tolerance": 0.0},
+        {"tolerance": 0.06},
+        {"seed": True},
+        {"seed": -1},
+        {"seed": 1.5},
+        {"max_seconds": 301},
+        {"max_seconds": float("nan")},
+        {"noise_floor": 0.0},
+        {"max_evals": 0},
+        {"holdout": 2.5},
+    ],
+)
 def test_bad_settings_are_refused(sim6_scene, kw):
     trials = make_trials(24)
     args = {"seed": 1, "tolerance": TOL, **kw}
@@ -345,10 +387,17 @@ def test_a_simulator_that_fails_fails_the_run(sim6_scene, exc):
 
 
 def test_param_specs_are_checked():
-    for kw in ({"key": "geometry.ball.radius_m"}, {"key": MASS, "lower": 0.1, "upper": 0.1}, {"key": MASS, "lower": 0.0, "upper": 0.1},
-               {"key": MASS, "lower": float("nan"), "upper": 1}, {"key": MASS, "lower": True, "upper": 1},
-               {"key": MASS, "lower": "0", "upper": 1}, {"key": MASS, "lower": -1, "upper": 1},
-               {"key": ROLL, "lower": 0.0, "upper": 1, "index": -1}, {"key": ROLL, "lower": 0.0, "upper": 1, "index": True}):
+    for kw in (
+        {"key": "geometry.ball.radius_m"},
+        {"key": MASS, "lower": 0.1, "upper": 0.1},
+        {"key": MASS, "lower": 0.0, "upper": 0.1},
+        {"key": MASS, "lower": float("nan"), "upper": 1},
+        {"key": MASS, "lower": True, "upper": 1},
+        {"key": MASS, "lower": "0", "upper": 1},
+        {"key": MASS, "lower": -1, "upper": 1},
+        {"key": ROLL, "lower": 0.0, "upper": 1, "index": -1},
+        {"key": ROLL, "lower": 0.0, "upper": 1, "index": True},
+    ):
         with pytest.raises(SysIdError):
             ParamSpec(**{"lower": 0.001, "upper": 0.1, **kw})
 
@@ -356,13 +405,23 @@ def test_param_specs_are_checked():
 def test_the_start_value_must_be_strictly_inside_its_bounds(sim6_scene):
     trials = make_trials(24)
     with pytest.raises(SysIdError, match="strictly inside"):
-        identify(sim6_scene, toy, specs(mass_bounds=(0.02, 0.1)), trials, real(trials), seed=1, tolerance=TOL)  # starts at 0.02
+        identify(
+            sim6_scene, toy, specs(mass_bounds=(0.02, 0.1)), trials, real(trials), seed=1, tolerance=TOL
+        )  # starts at 0.02
     with pytest.raises(SysIdError, match="list"):
         identify(sim6_scene, toy, [ParamSpec(ROLL, 0.001, 0.05)], trials, real(trials), seed=1, tolerance=TOL)
     with pytest.raises(SysIdError, match="no element"):
         identify(sim6_scene, toy, [ParamSpec(ROLL, 0.001, 0.05, index=7)], trials, real(trials), seed=1, tolerance=TOL)
     with pytest.raises(SceneError):
-        identify(sim6_scene, toy, [ParamSpec("physics.nope.mass_kg", 0.001, 0.05)], trials, real(trials), seed=1, tolerance=TOL)
+        identify(
+            sim6_scene,
+            toy,
+            [ParamSpec("physics.nope.mass_kg", 0.001, 0.05)],
+            trials,
+            real(trials),
+            seed=1,
+            tolerance=TOL,
+        )
 
 
 def test_a_run_over_its_time_cap_fails(sim6_scene):

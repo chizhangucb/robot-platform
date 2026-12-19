@@ -8,6 +8,7 @@ section runs where its capability is served and its ``lacks`` side runs where it
 - ``bc_mlp``: chunks only (``save`` never crosses the wire, so the client refuses it);
 - ``scripted``: chunks only, a policy with state between calls (``reset`` must reach the server).
 """
+
 import contextlib
 
 import pytest
@@ -33,18 +34,25 @@ def _served(name: str, **kw):
 
 
 TARGETS = [
-    Target("http_fake_futures", HttpPolicy, HttpPolicy.for_conformance, network=False,
-           available=lambda: (True, "")),
+    Target("http_fake_futures", HttpPolicy, HttpPolicy.for_conformance, network=False, available=lambda: (True, "")),
     Target("http_bc_mlp", HttpPolicy, _served("bc_mlp"), network=False, available=lambda: (True, "")),
-    Target("http_scripted", HttpPolicy, _served("scripted", waypoints=[[0.0] * 6, [0.3] * 6]), network=False,
-           available=lambda: (True, "")),
+    Target(
+        "http_scripted",
+        HttpPolicy,
+        _served("scripted", waypoints=[[0.0] * 6, [0.3] * 6]),
+        network=False,
+        available=lambda: (True, ""),
+    ),
 ]
 
 pytestmark = pytest.mark.parametrize("adapter", [pytest.param(t, id=t.id) for t in TARGETS], indirect=True)
 
 
-SERVED = {"http_fake_futures": {"chunks", "language", "history", "predicted_futures"}, "http_bc_mlp": {"chunks"},
-          "http_scripted": {"chunks"}}
+SERVED = {
+    "http_fake_futures": {"chunks", "language", "history", "predicted_futures"},
+    "http_bc_mlp": {"chunks"},
+    "http_scripted": {"chunks"},
+}
 
 
 def test_each_client_states_exactly_what_its_server_serves(adapter, request):

@@ -1,11 +1,27 @@
-"""The local xdist cap (tests/worker_cap.py): `-n auto` never starts more than 4 workers off CI."""
+"""The local xdist cap (tests/worker_cap.py): no local run starts more than 4 workers; CI is left alone."""
 
 import os
 import pathlib
 import subprocess
 import sys
+import tomllib
 
 import worker_cap
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ONE_TEST = "tests/test_worker_cap.py::test_local_count_is_clamped"
+
+
+def _run(*args, **extra_env):
+    env = {k: v for k, v in os.environ.items() if k not in ("CI", "GITHUB_ACTIONS")}
+    env.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-v", *args, ONE_TEST],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ROOT,
+    )
 
 
 def test_local_count_is_clamped():
@@ -13,30 +29,24 @@ def test_local_count_is_clamped():
     assert worker_cap.capped(2, env={}) == 2
 
 
-def test_ci_keeps_its_own_count():
-    assert worker_cap.capped(15, env={"CI": "true"}) == 15
+def test_github_actions_keeps_its_own_count():
+    assert worker_cap.capped(15, env={"GITHUB_ACTIONS": "true"}) == 15
 
 
-def test_cap_is_wired_into_the_repo_run():
-    """A real `-n auto` run of this repo's own config, told the machine has 64 CPUs, starts 4 workers."""
-    root = pathlib.Path(__file__).resolve().parent.parent
-    env = {k: v for k, v in os.environ.items() if k != "CI"}
-    env["PYTEST_XDIST_AUTO_NUM_WORKERS"] = "64"
-    run = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-n",
-            "auto",
-            "-p",
-            "no:cacheprovider",
-            "-v",
-            "tests/test_worker_cap.py::test_local_count_is_clamped",
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=root,
-    )
+def test_auto_is_capped_in_the_repo_run():
+    """A real `-n auto` run, told the machine has 64 CPUs, starts 4 workers."""
+    run = _run("-n", "auto", PYTEST_XDIST_AUTO_NUM_WORKERS="64")
     assert "created: 4/4 workers" in run.stdout, run.stdout + run.stderr
+
+
+def test_explicit_count_above_the_cap_is_capped_and_below_is_kept():
+    assert "created: 4/4 workers" in _run("-n", "8").stdout
+    assert "created: 2/2 workers" in _run("-n", "2").stdout
+
+
+def test_plain_run_is_one_process():
+    run = _run()
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "workers" not in run.stdout
+    addopts = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["pytest"]["ini_options"]["addopts"]
+    assert "-n" not in addopts.split() and "numprocesses" not in addopts

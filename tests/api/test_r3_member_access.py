@@ -1,9 +1,18 @@
 """R3, CHI-987: ``Access.member_access`` and ``Access.check_member``, the public check of what a named member (not
 the caller) may do in a workspace. Same answer as ``authorize`` gives that member's own login, read fresh."""
+
 import pytest
 
-from rplat.api.auth import (ACCESS_WRITES, ADMIN, ENGINEER, OPERATOR, RIGHTS_DECIDE, Forbidden, NotFound,
-                            WorkspaceNotFound)
+from rplat.api.auth import (
+    ACCESS_WRITES,
+    ADMIN,
+    ENGINEER,
+    OPERATOR,
+    RIGHTS_DECIDE,
+    Forbidden,
+    NotFound,
+    WorkspaceNotFound,
+)
 
 
 @pytest.fixture
@@ -14,8 +23,14 @@ def team(people, access, sign_in):
     agent = access.add_agent(alice, ws, display_name="bot", roles=[ENGINEER])
     gone = access.add_member(alice, ws, email="gone@example.com", roles=[ADMIN])
     access.remove_member(alice, ws, gone["member_id"])
-    return {**people, "carol": carol["member_id"], "dan": dan["member_id"], "agent": agent["member_id"],
-            "gone": gone["member_id"], "carol_tok": sign_in("carol@example.com")}
+    return {
+        **people,
+        "carol": carol["member_id"],
+        "dan": dan["member_id"],
+        "agent": agent["member_id"],
+        "gone": gone["member_id"],
+        "carol_tok": sign_in("carol@example.com"),
+    }
 
 
 def test_member_access_is_what_authorize_gives_that_members_login(team, access):
@@ -23,7 +38,12 @@ def test_member_access_is_what_authorize_gives_that_members_login(team, access):
     p = access.member_access(ws, team["carol"])
     via_login = access.authorize(team["carol_tok"], ws, "workspace:read")
     assert (p.member_id, p.kind, p.roles, p.permissions, p.start_stations) == (
-        via_login.member_id, via_login.kind, via_login.roles, via_login.permissions, via_login.start_stations)
+        via_login.member_id,
+        via_login.kind,
+        via_login.roles,
+        via_login.permissions,
+        via_login.start_stations,
+    )
     assert p.start_stations == {team["s1"]} and RIGHTS_DECIDE not in p.permissions
 
 
@@ -34,8 +54,9 @@ def test_an_agent_never_holds_access_writes_through_member_access(team, access):
 
 def test_check_member_refuses_by_name(team, access):
     ws = team["ws"]
-    admin = next(m["member_id"] for m in access.list_members(team["alice"], ws)
-                 if m["display_name"] == "alice@example.com")
+    admin = next(
+        m["member_id"] for m in access.list_members(team["alice"], ws) if m["display_name"] == "alice@example.com"
+    )
     assert access.check_member(ws, admin, RIGHTS_DECIDE).member_id == admin
     for who, roles in ((team["carol"], "operator"), (team["dan"], "engineer")):
         with pytest.raises(Forbidden) as e:

@@ -1,6 +1,7 @@
 """Lesson (PLAN.md section 6, Exceptions): a skipped check is a structured record with who and why, and it excludes
 the run from clean comparisons. A skipped changeover step is one: a ``CheckException`` on the station, and the
 station runs no line cycle until the step is done."""
+
 from rplat.adapters.meta.sqlite import SQLiteStore
 from rplat.fleet import changeover as c
 from rplat.schema import CheckException, Station, Task

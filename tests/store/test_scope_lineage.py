@@ -1,4 +1,5 @@
 """Workspace scoping and lineage/impact queries (A09), on SQLite and the fake."""
+
 import json
 import os
 import time
@@ -235,8 +236,18 @@ def test_lineage_and_impact_walk_a_52_version_chain_to_the_end(meta):
     ws = new_id("ws")
     chain = []
     for i in range(52):
-        chain.append(meta.put(Task(workspace_id=ws, key="chain", name="chain", success_criteria="done",
-                                   version=i + 1, previous_id=chain[-1].id if chain else None)))
+        chain.append(
+            meta.put(
+                Task(
+                    workspace_id=ws,
+                    key="chain",
+                    name="chain",
+                    success_criteria="done",
+                    version=i + 1,
+                    previous_id=chain[-1].id if chain else None,
+                )
+            )
+        )
     s = scoped(meta, ws)
     assert len(lineage(s, chain[-1].id)) == 52
     assert len(impact(s, chain[0].id)) == 51
@@ -248,8 +259,16 @@ def test_a_chain_beyond_the_python_recursion_limit(tmp_path):
     m = FakeMetaStore()
     ws, prev = new_id("ws"), None
     for i in range(1500):
-        prev = m.put(Task(workspace_id=ws, key="long", name="long", success_criteria="done", version=i + 1,
-                          previous_id=prev.id if prev else None))
+        prev = m.put(
+            Task(
+                workspace_id=ws,
+                key="long",
+                name="long",
+                success_criteria="done",
+                version=i + 1,
+                previous_id=prev.id if prev else None,
+            )
+        )
     assert len(lineage(scoped(m, ws), prev.id)) == 1500
 
 

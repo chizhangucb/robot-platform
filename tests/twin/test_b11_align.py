@@ -1,12 +1,12 @@
 """B11 unit: alignment recovers a known transform, and refuses what cannot fix one."""
+
 import math
 
 import numpy as np
 import pytest
 from b11_helpers import random_similarity, rz
 
-from rplat.twin.align import (AlignError, Alignment, Similarity, align_to_cameras, rotation_angle_deg,
-                              umeyama)
+from rplat.twin.align import AlignError, Alignment, Similarity, align_to_cameras, rotation_angle_deg, umeyama
 
 
 def _cams(n=4, seed=0):

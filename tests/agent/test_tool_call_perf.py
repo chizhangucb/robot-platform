@@ -6,6 +6,7 @@ tail pass, CHI-1179; a fixed 20 ms failed a slower AMD EPYC runner whose py_ms i
 the limit was tuned on). The limit scales with the runner's calibration from tests/timing_calibration.py (the one the
 loop lateness gates report against): 20 ms * max(1, py_ms / 7.5). A runner at or faster than the reference keeps
 20 ms. test_tool_call_gate.py shows a slowed tool path still fails it at any calibration."""
+
 from __future__ import annotations
 
 import pytest

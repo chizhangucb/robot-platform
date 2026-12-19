@@ -13,6 +13,7 @@
 
 Each test failed on bd89427 unless its docstring says it is a guard.
 """
+
 import gc
 import os
 import signal
@@ -96,6 +97,7 @@ def _spy_heap(monkeypatch, *rigs):
             if sys._getframe(1).f_globals.get("__name__") == "rplat.station.loop":
                 calls.append((name, any(r.s0.armed for r in rigs), threading.current_thread().name))
             return real[name](*a, **k)
+
         return fn
 
     monkeypatch.setattr(gc, "collect", spy("collect"))
@@ -304,17 +306,26 @@ def _rig_with_an_older_system0(*args, **kwargs):
     rig = teleop_rig(*args, **kwargs)
     older = rig.s0
     older._user_event = lambda e: None
-    active = System0(rig.robot, older.limits, station_id=older.station_id, workspace_id=older.workspace_id,
-                     session_id=older.session_id, clock_ns=rig.clock.mono_ns, on_event=rig.loop.on_system0_event)
+    active = System0(
+        rig.robot,
+        older.limits,
+        station_id=older.station_id,
+        workspace_id=older.workspace_id,
+        session_id=older.session_id,
+        clock_ns=rig.clock.mono_ns,
+        on_event=rig.loop.on_system0_event,
+    )
     rig.older = older
     rig.s0 = rig.loop.s0 = active
     return rig
 
 
-@pytest.mark.parametrize("line,in_flight", [(round6.ACT, "out"), (round6.GATE, "refused")],
-                         ids=["past_the_final_gate", "at_the_final_gate"])
-def test_an_inactive_system0_at_the_station_never_masks_the_armed_ones_write_in_flight(tmp_path, monkeypatch,
-                                                                                       term_noted, line, in_flight):
+@pytest.mark.parametrize(
+    "line,in_flight", [(round6.ACT, "out"), (round6.GATE, "refused")], ids=["past_the_final_gate", "at_the_final_gate"]
+)
+def test_an_inactive_system0_at_the_station_never_masks_the_armed_ones_write_in_flight(
+    tmp_path, monkeypatch, term_noted, line, in_flight
+):
     monkeypatch.setattr(round6, "teleop_rig", _rig_with_an_older_system0)
     s = round6._toctou(tmp_path, signal.SIGTERM, line)
     assert s["acts_after_latch"] == (1 if in_flight == "out" else 0)

@@ -1,4 +1,5 @@
 """A whole run: station check, limits from the snapshot's safety profile, episodes, the session indexed and stored."""
+
 import json
 
 import pytest
@@ -28,8 +29,9 @@ def go(platform, wiring=None, **kw):
     kw = {"episodes": 2, "episode_s": 0.5, "sim_time": True, "threaded": False, **kw}
     if "checkpoint_id" not in kw:
         kw.setdefault("policy_name", "scripted")
-    return run_sim_session(platform, wiring or SimWiring(control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID,
-                           allow_fakes=True, **kw)
+    return run_sim_session(
+        platform, wiring or SimWiring(control_hz=50.0), workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, **kw
+    )
 
 
 def test_a_run_records_one_session_with_its_snapshot_and_indexes_it(tmp_path):
@@ -113,8 +115,10 @@ def cli_home(tmp_path, monkeypatch):
 
 def test_rplat_run_records_a_session(cli_home, monkeypatch):
     monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
-    r = CliRunner().invoke(build_app(), ["run", "--station", "sim6", "--policy", "scripted", "--episodes", "2",
-                                         "--episode-s", "0.3", "--json"])
+    r = CliRunner().invoke(
+        build_app(),
+        ["run", "--station", "sim6", "--policy", "scripted", "--episodes", "2", "--episode-s", "0.3", "--json"],
+    )
     assert r.exit_code == 0, r.output
     out = json.loads(r.output)
     assert len(out["episodes"]) == 2 and out["snapshot_id"].startswith("snap_")

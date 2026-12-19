@@ -10,6 +10,7 @@
    again did nothing. Now a recorded decision naming the copy's licence clears the mark in any spelling, without
    rewriting the copy, and a refusal of a stale copy says to run ``rplat data revise`` again, which works.
 """
+
 import time
 
 import pytest
@@ -92,9 +93,17 @@ def test_a_grant_is_refused_for_a_licence_row_with_no_recorded_decision(home, tm
     with world.index._locked():
         snap = world.index.snapshot(("episode", "label"))
         row = next(r for r in snap["episode"] if r["episode_id"] == eid)
-        snap["label"].append({"workspace_id": row["workspace_id"], "session_id": row["session_id"], "episode_id": eid,
-                              "key": "license", "value": "MIT", "member_id": "mem_olderwriter",
-                              "time_ns": time.time_ns()})
+        snap["label"].append(
+            {
+                "workspace_id": row["workspace_id"],
+                "session_id": row["session_id"],
+                "episode_id": eid,
+                "key": "license",
+                "value": "MIT",
+                "member_id": "mem_olderwriter",
+                "time_ns": time.time_ns(),
+            }
+        )
         world.index._commit({"label": snap["label"]})
     world.ds.refresh()
     gcode, gout = run("data", "allow-export", eid, "lerobot")
@@ -159,14 +168,25 @@ def test_a_held_source_copy_reached_only_through_the_index_link_is_read():
     from rplat.schema.ids import new_id
 
     src, der = _ep_id(), _ep_id()
-    index_rows = [{"episode_id": der, "record_json": Episode(
-        id=der, workspace_id=LOCAL, session_id=new_id("ses"), station_id=new_id("sta"), index=0,
-        derived_from=src).model_dump_json()}]
+    index_rows = [
+        {
+            "episode_id": der,
+            "record_json": Episode(
+                id=der,
+                workspace_id=LOCAL,
+                session_id=new_id("ses"),
+                station_id=new_id("sta"),
+                index=0,
+                derived_from=src,
+            ).model_dump_json(),
+        }
+    ]
     rev = SimpleNamespace(episode_ids=(der,))
     meta = SimpleNamespace(find=lambda cls: [rev] if cls is DatasetRevision else [], try_get=lambda cls, i: None)
     tables = {"episode": index_rows, "label": []}  # the index as ``RightsRead`` reads it: one snapshot
-    ds = SimpleNamespace(meta=meta, index=SimpleNamespace(rows=lambda t: tables[t],
-                                                          snapshot=lambda ts: {t: tables[t] for t in ts}))
+    ds = SimpleNamespace(
+        meta=meta, index=SimpleNamespace(rows=lambda t: tables[t], snapshot=lambda ts: {t: tables[t] for t in ts})
+    )
     assert R.revision_copies(ds) == {der, src}
 
 
@@ -192,8 +212,14 @@ def test_a_clear_meta_copy_still_grants_and_exports(home, tmp_path, changes):
 
 
 #: Marks main's revise left on the meta copy beside a decided licence (main cleared only the exact lower case).
-MAIN_LEFT = ["LICENSE_UNKNOWN", "License_Conflict", " license_unknown ", "license _conflict", "ｌｉｃｅｎｓｅ_ｕｎｋｎｏｗｎ",
-             "license_unknown"]
+MAIN_LEFT = [
+    "LICENSE_UNKNOWN",
+    "License_Conflict",
+    " license_unknown ",
+    "license _conflict",
+    "ｌｉｃｅｎｓｅ_ｕｎｋｎｏｗｎ",
+    "license_unknown",
+]
 
 
 def _decided_then_revised(home, mark):

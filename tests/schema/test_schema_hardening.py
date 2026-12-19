@@ -1,4 +1,5 @@
 """Review round 2: refused changes leave no trace, copies are checked, lineage reaches held-out episodes."""
+
 import copy
 import math
 import pickle
@@ -58,18 +59,37 @@ def cross_field_cases():
     a, b = new_id("sta"), new_id("sta")
     ses = new_id("ses")
     return [
-        (Rollout(workspace_id=WS, checkpoint_id=new_id("ck"), station_ids=[a, b], stages=[[a], [b]]),
-         "current_stage", 7),
+        (
+            Rollout(workspace_id=WS, checkpoint_id=new_id("ck"), station_ids=[a, b], stages=[[a], [b]]),
+            "current_stage",
+            7,
+        ),
         (Workspace(workspace_id=WS, name="w"), "name", ""),
         (Event(workspace_id=WS, type="x", session_id=ses, topic="/session/events", sequence=4), "sequence", 5),
         (Event(workspace_id=WS, type="x", session_id=ses, topic="/session/events", sequence=4), "topic", None),
-        (StartToken(workspace_id=WS, station_id=a, member_id=new_id("mem"), method="button", issued_at_ns=10,
-                    expires_at_ns=20), "expires_at_ns", 5),
+        (
+            StartToken(
+                workspace_id=WS,
+                station_id=a,
+                member_id=new_id("mem"),
+                method="button",
+                issued_at_ns=10,
+                expires_at_ns=20,
+            ),
+            "expires_at_ns",
+            5,
+        ),
         (FeatureStatus(workspace_id=WS, feature="x"), "hardware_proven", Proof(evidence="e", by=new_id("mem"))),
-        (CheckException(workspace_id=WS, check="c", skipped_by=new_id("mem"), reason="r", station_id=a),
-         "station_id", None),
-        (Episode(workspace_id=WS, session_id=ses, station_id=a, index=0, start_time_ns=10, end_time_ns=20),
-         "end_time_ns", 5),
+        (
+            CheckException(workspace_id=WS, check="c", skipped_by=new_id("mem"), reason="r", station_id=a),
+            "station_id",
+            None,
+        ),
+        (
+            Episode(workspace_id=WS, session_id=ses, station_id=a, index=0, start_time_ns=10, end_time_ns=20),
+            "end_time_ns",
+            5,
+        ),
         (Episode(workspace_id=WS, session_id=ses, station_id=a, index=0), "task_version", 2),
         (Takeover(workspace_id=WS, session_id=ses, arm="l", start_time_ns=10), "end_time_ns", 5),
         (fresh(PolicyCall), "response_time_ns", 0),
@@ -174,8 +194,7 @@ def test_a_bypassed_nested_instance_is_checked_by_its_holder():
 
 
 def _ep(**kw):
-    return Episode(**({"workspace_id": WS, "session_id": new_id("ses"), "station_id": new_id("sta"), "index": 0}
-                      | kw))
+    return Episode(**({"workspace_id": WS, "session_id": new_id("ses"), "station_id": new_id("sta"), "index": 0} | kw))
 
 
 def _setup():
@@ -191,8 +210,13 @@ def test_a_derived_copy_of_a_held_out_episode_cannot_train():
     copy2 = copy1.derive()
     clean = _ep()
     eps = [held, copy1, copy2, clean]
-    rev = DatasetRevision(workspace_id=WS, name="r", task_id=task, episode_ids=[copy2.id, clean.id],
-                         splits=[{"name": "train", "role": "train", "episode_ids": [copy2.id, clean.id]}])
+    rev = DatasetRevision(
+        workspace_id=WS,
+        name="r",
+        task_id=task,
+        episode_ids=[copy2.id, clean.id],
+        splits=[{"name": "train", "role": "train", "episode_ids": [copy2.id, clean.id]}],
+    )
     with pytest.raises(ValueError, match=f"shares origin {held.id} with held-out {held.id}"):
         assert_disjoint(rev, ho, lineage_of(eps))
 
@@ -201,9 +225,16 @@ def test_a_derived_copy_in_an_eval_split_passes():
     task, held, ho = _setup()
     c = held.derive()
     clean = _ep()
-    rev = DatasetRevision(workspace_id=WS, name="r", task_id=task, episode_ids=[c.id, clean.id],
-                         splits=[{"name": "train", "role": "train", "episode_ids": [clean.id]},
-                                 {"name": "score", "role": "eval", "episode_ids": [c.id]}])
+    rev = DatasetRevision(
+        workspace_id=WS,
+        name="r",
+        task_id=task,
+        episode_ids=[c.id, clean.id],
+        splits=[
+            {"name": "train", "role": "train", "episode_ids": [clean.id]},
+            {"name": "score", "role": "eval", "episode_ids": [c.id]},
+        ],
+    )
     assert_disjoint(rev, ho, lineage_of([held, c, clean]))
 
 
@@ -218,20 +249,34 @@ def _family():
 
 def _train(*eps):
     ids = [e.id for e in eps]
-    return DatasetRevision(workspace_id=WS, name="r", task_id=new_id("task"), episode_ids=ids,
-                           splits=[{"name": "train", "role": "train", "episode_ids": ids}])
+    return DatasetRevision(
+        workspace_id=WS,
+        name="r",
+        task_id=new_id("task"),
+        episode_ids=ids,
+        splits=[{"name": "train", "role": "train", "episode_ids": ids}],
+    )
 
 
 def _hold(*eps):
-    return HeldOutSet(workspace_id=WS, name="ho", task_id=new_id("task"), episode_ids=[e.id for e in eps],
-                      locked_by=new_id("mem"))
+    return HeldOutSet(
+        workspace_id=WS, name="ho", task_id=new_id("task"), episode_ids=[e.id for e in eps], locked_by=new_id("mem")
+    )
 
 
-@pytest.mark.parametrize("held,train", [
-    ("a", "d1"), ("a", "dd"),  # descendant of held-out
-    ("d1", "a"), ("dd", "a"), ("dd", "d1"),  # ancestor of held-out
-    ("d1", "d2"), ("dd", "d2"), ("d2", "dd"),  # sibling or cousin: same capture, other trim
-])
+@pytest.mark.parametrize(
+    "held,train",
+    [
+        ("a", "d1"),
+        ("a", "dd"),  # descendant of held-out
+        ("d1", "a"),
+        ("dd", "a"),
+        ("dd", "d1"),  # ancestor of held-out
+        ("d1", "d2"),
+        ("dd", "d2"),
+        ("d2", "dd"),  # sibling or cousin: same capture, other trim
+    ],
+)
 def test_anything_sharing_an_origin_with_a_held_out_episode_cannot_train(held, train):
     a, d1, d2, dd, other, lin = _family()
     eps = {"a": a, "d1": d1, "d2": d2, "dd": dd}
@@ -255,6 +300,7 @@ def test_held_out_episodes_need_lineage_too():
 @pytest.mark.parametrize("missing", ["train", "held", "ancestor"])
 def test_a_lineage_mapping_missing_one_episode_is_refused(missing):
     from collections import defaultdict
+
     a, d1, d2, dd, other, lin = _family()
     gone = {"train": other.id, "held": dd.id, "ancestor": a.id}[missing]
     partial = {k: v for k, v in lin.items() if k != gone}
@@ -273,6 +319,7 @@ def test_a_lineage_value_must_be_an_id_or_none():
 
 def test_a_long_shared_chain_is_walked_once():
     import time
+
     chain = [new_id("ep") for _ in range(50_000)]
     lin = {chain[i]: chain[i - 1] for i in range(1, len(chain))} | {chain[0]: None}
     lone = new_id("ep")
@@ -348,8 +395,9 @@ def test_frame_workspace_cannot_be_deleted():
 # ---- follow-ups ----
 
 
-@pytest.mark.parametrize("bad", [{1, 2}, frozenset({1}), b"ab", bytearray(b"ab"), Decimal("NaN"), Decimal("1.5"),
-                                 object(), {1: "int key"}])
+@pytest.mark.parametrize(
+    "bad", [{1, 2}, frozenset({1}), b"ab", bytearray(b"ab"), Decimal("NaN"), Decimal("1.5"), object(), {1: "int key"}]
+)
 def test_free_form_maps_hold_json_values_only(bad):
     with pytest.raises(ValidationError):
         Event(workspace_id=WS, type="x", data={"v": bad})
@@ -396,8 +444,14 @@ def test_rollout_plan_is_fixed_once_made():
 
 
 def test_frozen_dict_never_hands_out_its_backing_dict():
-    rec = Recipe(workspace_id=WS, key="pick", name="pick", rung="bc", trainer="local",
-                 config={"max_force": 1, "nested": {"x": [1, 2]}})
+    rec = Recipe(
+        workspace_id=WS,
+        key="pick",
+        name="pick",
+        rung="bc",
+        trainer="local",
+        config={"max_force": 1, "nested": {"x": [1, 2]}},
+    )
     deep = copy.deepcopy(rec)
     rec.config.__reduce__()[1][0]["max_force"] = 999
     assert rec.config["max_force"] == 1 and deep.config["max_force"] == 1
@@ -406,8 +460,13 @@ def test_frozen_dict_never_hands_out_its_backing_dict():
     assert rec.config["max_force"] == 1
     with pytest.raises(TypeError):
         rec.config._items[0] = ("max_force", 5)
-    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
-                           devices=fresh(StationSnapshot).devices, safety_profile={"max_force": 1})
+    snap = StationSnapshot(
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        version=1,
+        devices=fresh(StationSnapshot).devices,
+        safety_profile={"max_force": 1},
+    )
     snap.safety_profile.__reduce__()[1][0]["max_force"] = 999
     assert snap.digest == snap.content_digest()
     StationSnapshot.model_validate(snap)
@@ -443,15 +502,26 @@ def test_frozen_dict_operators_never_hand_out_mutable_state():
     r = _recipe()
     deep = copy.deepcopy(r)
     cfg = r.config
-    for attempt in (lambda: cfg == _Grabber(), lambda: cfg != _Grabber(), lambda: cfg | _Grabber(),
-                    lambda: _Grabber() | cfg, lambda: cfg._items == _Grabber(), lambda: cfg._items | _Grabber()):
+    for attempt in (
+        lambda: cfg == _Grabber(),
+        lambda: cfg != _Grabber(),
+        lambda: cfg | _Grabber(),
+        lambda: _Grabber() | cfg,
+        lambda: cfg._items == _Grabber(),
+        lambda: cfg._items | _Grabber(),
+    ):
         try:
             attempt()
         except TypeError:
             pass
     assert r.config["max_force"] == deep.config["max_force"] == 1
-    snap = StationSnapshot(workspace_id=WS, station_id=new_id("sta"), version=1,
-                           devices=fresh(StationSnapshot).devices, safety_profile={"max_force": 1})
+    snap = StationSnapshot(
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        version=1,
+        devices=fresh(StationSnapshot).devices,
+        safety_profile={"max_force": 1},
+    )
     merged = snap.safety_profile | {"max_force": 2}
     assert isinstance(merged, FrozenDict) and merged["max_force"] == 2
     left = {"max_force": 3} | snap.safety_profile
@@ -491,6 +561,7 @@ def test_store_keeps_the_workspace_as_a_column():
     st = Station(workspace_id=WS, name="bench")
     s.put(st)
     from rplat.adapters.meta._sql import Row
+
     with s.Session() as sess:
         assert sess.get(Row, ("station", st.id)).workspace_id == WS
 
@@ -511,8 +582,11 @@ def test_created_at_refuses_naive_and_is_kept_in_utc(record):
     with pytest.raises(ValidationError):
         type(record).model_validate(body | {"created_at": _NOON.replace(tzinfo=None)})
     with pytest.raises(ValidationError):
-        type(record).model_validate_json(record.model_dump_json().replace(
-            record.created_at.isoformat().replace("+00:00", "Z"), "2026-01-01T12:00:00"))
+        type(record).model_validate_json(
+            record.model_dump_json().replace(
+                record.created_at.isoformat().replace("+00:00", "Z"), "2026-01-01T12:00:00"
+            )
+        )
     moved = type(record).model_validate(body | {"created_at": _NOON.astimezone(_PLUS_ONE)})
     assert moved.created_at == _NOON and moved.created_at.utcoffset() == timedelta(0)
     assert moved.created_at.tzinfo is timezone.utc

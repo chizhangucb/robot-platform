@@ -1,6 +1,7 @@
 """C10 perf: the fleet page with ten stations, and every other new screen, on real records: server time, fails
 above 500 ms (plan C10). Measured as the A14 perf test measures (in process, the slowest of five loads after one
 warm-up), and runs in the serial timing job (the module name says perf). The load average is printed beside it."""
+
 from __future__ import annotations
 
 import os

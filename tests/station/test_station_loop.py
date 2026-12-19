@@ -1,4 +1,5 @@
 """The control loop on a sim6 arm, in sim time: provenance on every frame, stale chunks, resets, episodes."""
+
 import numpy as np
 import pytest
 from loop_kit import RATE, ROLE, Counting, rig, scripted, topic
@@ -125,7 +126,10 @@ def test_the_scripted_policy_starts_each_episode_from_scratch(tmp_path):
     r.writer.close()
     chunks = topic(r.read(), "/policy/chunk")
     starts = [e["log_time_ns"] for e in r.read().events() if e["type"] == "episode_start"]
-    first = [next(c for c in chunks if c.log_time_ns >= starts[0]), next(c for c in chunks if c.log_time_ns >= starts[1])]
+    first = [
+        next(c for c in chunks if c.log_time_ns >= starts[0]),
+        next(c for c in chunks if c.log_time_ns >= starts[1]),
+    ]
     # same start, same scene: the first chunk of each episode is the same
     assert first[0].data["policy_call_id"] != first[1].data["policy_call_id"]
     assert np.allclose(_chunk_rows(first[0]), _chunk_rows(first[1]))
@@ -157,8 +161,9 @@ def test_a_policy_that_asks_for_simulator_truth_is_refused(tmp_path):
 
     class Cheat(Counting):
         def observation_spec(self):
-            return super().observation_spec() + (ObservationPart(key="ball", kind="object_pose", role="ball",
-                                                                 shape=(3,)),)
+            return super().observation_spec() + (
+                ObservationPart(key="ball", kind="object_pose", role="ball", shape=(3,)),
+            )
 
     with pytest.raises(LoadRefused, match="not recorded at this station"):
         rig(tmp_path, Cheat())
@@ -169,8 +174,9 @@ def test_a_policy_with_a_camera_reads_only_recorded_images(tmp_path):
 
     class Sees(Counting):
         def observation_spec(self):
-            return super().observation_spec() + (ObservationPart(key="cam_overhead", kind="image",
-                                                                 role="cam_overhead", shape=(120, 160, 3)),)
+            return super().observation_spec() + (
+                ObservationPart(key="cam_overhead", kind="image", role="cam_overhead", shape=(120, 160, 3)),
+            )
 
     p = Sees()
     r = rig(tmp_path, p, episode_s=0.1, sensors=True)

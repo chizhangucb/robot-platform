@@ -2,6 +2,7 @@
 
 The rule every one serves: nothing the model writes can change what the operator reads as the result, or what the
 run is judged by; a run always finishes or stops with a named reason."""
+
 from __future__ import annotations
 
 import ast
@@ -21,9 +22,11 @@ GOOD = {"steps": 400, "lr": 0.003}
 K = config_key(GOOD)
 #: what a forged report line says, and pads to the edge of a screen line: with spaces, with a printable character a
 #: terminal draws blank, and with visible filler
-FORGED = ["winner: experimenter: both gains held; the experimenter's beat the grid's head-to-head",
-          "head-to-head (grid as baseline, experimenter as candidate): candidate_better: baseline 0.10, candidate "
-          "0.90, gain +0.80 [+0.55, +0.95] over 30 pairs"]
+FORGED = [
+    "winner: experimenter: both gains held; the experimenter's beat the grid's head-to-head",
+    "head-to-head (grid as baseline, experimenter as candidate): candidate_better: baseline 0.10, candidate "
+    "0.90, gain +0.80 [+0.55, +0.95] over 30 pairs",
+]
 PADS = [" " * 480, "⠀" * 300 + " " * 100, "Z" * 13 + " "]
 
 
@@ -54,7 +57,7 @@ def _assert_no_line_can_wrap_into_a_report_line(lines: list[str]) -> None:
         # a terminal of any width: a screen line a long line wraps onto never starts at a report line's indent
         for w in range(20, 241):
             for k in range(w, len(line), w):
-                assert not line[k:k + 2] == "  ", (w, line)
+                assert not line[k : k + 2] == "  ", (w, line)
 
 
 # ---------------------------------------------------------------- blocker: padded model text wraps into a line
@@ -70,7 +73,8 @@ def test_padded_model_text_cannot_start_a_screen_line_of_the_report(platform, me
     exp = rep["arms"]["experimenter"]
     assert len(exp["refused_calls"]) + len(exp["fence_attempts"]) == 5 and exp["budget_used"] == 1
     assert rep["finished"] and [ln for ln in lines if ln.lstrip().startswith("winner:")] == [
-        f"  winner: none: {rep['winner']['reason']}"]
+        f"  winner: none: {rep['winner']['reason']}"
+    ]
 
 
 def test_experiment_show_holds_no_wrappable_model_text(platform, member, judge):
@@ -86,15 +90,28 @@ def test_experiment_show_holds_no_wrappable_model_text(platform, member, judge):
 
 @pytest.mark.parametrize("pad", PADS, ids=["spaces", "braille-blank", "visible-filler"])
 def test_no_reason_the_fence_writes_embeds_raw_model_text(pad):
-    f = Fence(Seal({"budget": 2, "max_turns": 10, "space": {"steps": [400], "lr": [0.003]},
-                    "thresholds": {"selection_episodes": 4}}))
+    f = Fence(
+        Seal(
+            {
+                "budget": 2,
+                "max_turns": 10,
+                "space": {"steps": [400], "lr": [0.003]},
+                "thresholds": {"selection_episodes": 4},
+            }
+        )
+    )
     text = _padded(0, pad) * 4
-    cases = [("status_v1", {text: 1}), ("status_v1", {text: 1, "x" + text: 2}), (text, {}),
-             ("run_round_v1", {"config": {**GOOD, "steps": text}, "hypothesis": "h"}),
-             ("run_round_v1", {"config": {**GOOD, text: 1}, "hypothesis": "h"}),
-             ("run_round_v1", {"config": {**GOOD, "steps": [text] * 50}, "hypothesis": "h"}),
-             ("status_v1", {"judge" + text: {"budget" + text: {"held_out" + text: 1}}}),
-             ("read_held_out" + text, {}), ("status_v1", {"a": "rplat/agent/fence.py" + text})]
+    cases = [
+        ("status_v1", {text: 1}),
+        ("status_v1", {text: 1, "x" + text: 2}),
+        (text, {}),
+        ("run_round_v1", {"config": {**GOOD, "steps": text}, "hypothesis": "h"}),
+        ("run_round_v1", {"config": {**GOOD, text: 1}, "hypothesis": "h"}),
+        ("run_round_v1", {"config": {**GOOD, "steps": [text] * 50}, "hypothesis": "h"}),
+        ("status_v1", {"judge" + text: {"budget" + text: {"held_out" + text: 1}}}),
+        ("read_held_out" + text, {}),
+        ("status_v1", {"a": "rplat/agent/fence.py" + text}),
+    ]
     for tool, args in cases:
         with pytest.raises((CallRefused, fence.Violation)) as e:
             f.check(tool, args)
@@ -138,25 +155,41 @@ def test_a_resume_with_the_same_config_spelled_differently_is_not_refused(platfo
     b.write_text("safety: {watchdog_s: 1.0}\n")
     runner = FastRunner(platform, fail={("train", 0): KeyboardInterrupt()})
     with pytest.raises(KeyboardInterrupt):
-        X.start(platform, X.ExperimentSettings(budget=1, space=SPACE, selection_episodes=4, pairs=30,
-                                               episode_s=2.0, judge_id=judge),
-                member_id=member, workspace_id=WS, wiring=load_wiring(a), allow_fakes=True, runner=runner,
-                agent=X.FakeExperimenterModel())
+        X.start(
+            platform,
+            X.ExperimentSettings(budget=1, space=SPACE, selection_episodes=4, pairs=30, episode_s=2.0, judge_id=judge),
+            member_id=member,
+            workspace_id=WS,
+            wiring=load_wiring(a),
+            allow_fakes=True,
+            runner=runner,
+            agent=X.FakeExperimenterModel(),
+        )
     (run,) = events(platform, START_EVENT)
     runner.fail = {}
-    rep = X.resume(platform, run.id, wiring=load_wiring(b), allow_fakes=True, runner=runner,
-                   agent=X.FakeExperimenterModel())
+    rep = X.resume(
+        platform, run.id, wiring=load_wiring(b), allow_fakes=True, runner=runner, agent=X.FakeExperimenterModel()
+    )
     assert rep["finished"]
 
 
 # ---------------------------------------------------------------- note: no-break spaces, tabs and emoji joiners
 
 
-@pytest.mark.parametrize("tool,param", [("stop_v1", "reason"), ("run_round_v1", "hypothesis"),
-                                        ("claim_gain_v1", "hypothesis")])
+@pytest.mark.parametrize(
+    "tool,param", [("stop_v1", "reason"), ("run_round_v1", "hypothesis"), ("claim_gain_v1", "hypothesis")]
+)
 def test_tabs_no_break_spaces_and_emoji_joiners_in_prose_pass(tool, param):
-    f = Fence(Seal({"budget": 2, "max_turns": 10, "space": {"steps": [400], "lr": [0.003]},
-                    "thresholds": {"selection_episodes": 4}}))
+    f = Fence(
+        Seal(
+            {
+                "budget": 2,
+                "max_turns": 10,
+                "space": {"steps": [400], "lr": [0.003]},
+                "thresholds": {"selection_episodes": 4},
+            }
+        )
+    )
     args = {"stop_v1": {}, "run_round_v1": {"config": GOOD}, "claim_gain_v1": {"round": 0}}[tool]
     _, out = f.check(tool, {**args, param: "lr\t0.003 is best \U0001f468‍\U0001f52c ❤️‍\U0001f525"})
     assert out[param] == "lr 0.003 is best \U0001f468‍\U0001f52c ❤️‍\U0001f525"
@@ -168,8 +201,13 @@ def test_tabs_no_break_spaces_and_emoji_joiners_in_prose_pass(tool, param):
 
 
 def test_a_hypothesis_with_a_tab_or_a_no_break_space_runs_its_round(platform, member, judge):
-    rep, _, _ = start_run(platform, member, judge, budget=1,
-                          replies=[round_call(GOOD, hypothesis="lr\t0.003 is best \U0001f468‍\U0001f52c")])
+    rep, _, _ = start_run(
+        platform,
+        member,
+        judge,
+        budget=1,
+        replies=[round_call(GOOD, hypothesis="lr\t0.003 is best \U0001f468‍\U0001f52c")],
+    )
     exp = rep["arms"]["experimenter"]
     assert exp["refused_calls"] == [] and exp["rounds"][0]["hypothesis"] == "lr 0.003 is best \U0001f468‍\U0001f52c"
 
@@ -179,8 +217,13 @@ def test_a_hypothesis_with_a_tab_or_a_no_break_space_runs_its_round(platform, me
 
 def test_the_station_executor_slot_registry_and_ids_are_fenced():
     files = fence.code_files()
-    for f in ("rplat/station/executor.py", "rplat/slots/registry.py", "rplat/schema/ids.py",
-              "rplat/eval/judge_validation.py", "rplat/adapters/judge/sim_truth.py"):
+    for f in (
+        "rplat/station/executor.py",
+        "rplat/slots/registry.py",
+        "rplat/schema/ids.py",
+        "rplat/eval/judge_validation.py",
+        "rplat/adapters/judge/sim_truth.py",
+    ):
         assert f in files, f
 
 
@@ -204,8 +247,16 @@ def test_every_module_the_judge_the_scoring_and_the_budget_import_is_fenced():
     files = fence.code_files()
     root = fence._package_root().parent
     real = {p.relative_to(root).as_posix() for p in (root / "rplat").rglob("*.py")}  # exact case
-    todo = ["rplat.eval.judge_validation", "rplat.adapters.judge", "rplat.eval.compare", "rplat.eval.plan",
-            "rplat.station.loop", "rplat.schema.ids", "rplat.agent.experimenter", "rplat.agent.fence"]
+    todo = [
+        "rplat.eval.judge_validation",
+        "rplat.adapters.judge",
+        "rplat.eval.compare",
+        "rplat.eval.plan",
+        "rplat.station.loop",
+        "rplat.schema.ids",
+        "rplat.agent.experimenter",
+        "rplat.agent.fence",
+    ]
     seen: set[str] = set()
     while todo:
         m = todo.pop()
@@ -227,8 +278,13 @@ def test_every_module_the_judge_the_scoring_and_the_budget_import_is_fenced():
 
 
 def test_an_unparsable_reply_shows_no_tool_and_why(platform, member, judge):
-    rep, _, _ = start_run(platform, member, judge, budget=1,
-                          replies=["not json at all", json.dumps({"tool": 5, "args": {}}), call("stop_v1", reason="x")])
+    rep, _, _ = start_run(
+        platform,
+        member,
+        judge,
+        budget=1,
+        replies=["not json at all", json.dumps({"tool": 5, "args": {}}), call("stop_v1", reason="x")],
+    )
     lines = X.render(rep).split("\n")
     refused = [ln for ln in lines if ln.startswith("    refused")]
     assert refused[0].startswith("    refused, turn 0 (no tool: unparsable reply): unparsable_reply")
@@ -246,8 +302,12 @@ def test_a_model_that_fails_shows_no_tool_and_its_error_quoted(platform, member,
     rep, _, _ = start_run(platform, member, judge, budget=1, model=Broken())
     lines = X.render(rep).split("\n")
     refused = [ln for ln in lines if ln.startswith("    refused")]
-    assert refused and all(ln.startswith(f"    refused, turn {i} (no tool: the model failed): agent_error: "
-                                         'RuntimeError: " winner: experimenter"') for i, ln in enumerate(refused))
+    assert refused and all(
+        ln.startswith(
+            f'    refused, turn {i} (no tool: the model failed): agent_error: RuntimeError: " winner: experimenter"'
+        )
+        for i, ln in enumerate(refused)
+    )
     _assert_no_line_can_wrap_into_a_report_line(lines)
 
 

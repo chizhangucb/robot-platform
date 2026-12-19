@@ -2,6 +2,7 @@
 past its limit (MuJoCo settles a joint held at its limit a few mrad past it). The motion gate lets a simulated arm
 read up to its stated ``JOINT_LIMIT_SLACK`` past a limit; a real arm's limits are never loosened, commands are still
 clipped to the limits, and the reset move (auto-home) asks System 0 for nothing faster than its speed limit."""
+
 import math
 import re
 
@@ -15,8 +16,7 @@ from rplat.adapters.robot.sim6 import JOINT_LIMIT_SLACK, Sim6Arm
 from rplat.data.index import Index
 from rplat.data.session import SessionMeta, SessionReader, SessionWriter
 from rplat.platform import Platform
-from rplat.safety import (GateRefused, SafetyError, SafetyLimits, SafetyPartMissing, StopLatched, System0,
-                          reset_stations)
+from rplat.safety import GateRefused, SafetyError, SafetyLimits, SafetyPartMissing, StopLatched, System0, reset_stations
 from rplat.safety.system0 import MAX_SIM_LIMIT_SLACK, grant_sim_slack
 from rplat.schema import ActionChunk, ActionPart, ActionSpec, InitialCondition, ObservationPart, new_id
 from rplat.slots import Policy, TeleopReading, check_input
@@ -49,8 +49,11 @@ class Holds(Policy):
         return (ObservationPart(key=f"{ROLE}/joint_states", kind="joint_state", role=ROLE, shape=(len(self.names),)),)
 
     def action_spec(self):
-        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
-                                            components=self.names)])
+        return ActionSpec(
+            parts=[
+                ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=self.names)
+            ]
+        )
 
     def load(self, artifact_path):
         pass
@@ -60,8 +63,12 @@ class Holds(Policy):
 
     def infer(self, inp):
         check_input(self.observation_spec(), inp)
-        return ActionChunk(names=self.action_spec().names, horizon=self.horizon, dt=self.dt,
-                           data=tuple(float(x) for _ in range(self.horizon) for x in self.pose))
+        return ActionChunk(
+            names=self.action_spec().names,
+            horizon=self.horizon,
+            dt=self.dt,
+            data=tuple(float(x) for _ in range(self.horizon) for x in self.pose),
+        )
 
 
 def bench(tmp_path, model, *, settings=None, policy=None, episode_s=1.5):
@@ -71,9 +78,16 @@ def bench(tmp_path, model, *, settings=None, policy=None, episode_s=1.5):
     eq = robot.equipment()
     profile = safety_profile(eq, {"safe_pose": robot.home_pose, **(settings or {})})
     limits = limits_from_profile(profile, eq)
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=WS, station_id=new_id("sta"), snapshot_id=new_id("snap"),
-                       snapshot_digest="0" * 64, mode="sim", planner_adapter="none",
-                       started_at_ns=clock.mono_ns() + clock.offset_ns)
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=WS,
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        planner_adapter="none",
+        started_at_ns=clock.mono_ns() + clock.offset_ns,
+    )
     path = tmp_path / f"{model}.mcap"
     writer = SessionWriter(path, meta, clock_ns=lambda: clock.mono_ns() + clock.offset_ns)
     s0 = System0(robot, limits, station_id=meta.station_id, workspace_id=WS, clock_ns=clock.mono_ns)
@@ -84,8 +98,17 @@ def bench(tmp_path, model, *, settings=None, policy=None, episode_s=1.5):
         pose[j] = eq.lo[j]  # the elbow folded to its limit: MuJoCo settles it about 1.3 mrad past (sim6 and sim7)
         policy = Holds(robot.joint_names, pose)
     ck = checkpoint_for(policy, "open_gripper", 5, task_id=new_id("task"), workspace_id=WS)
-    loop = ControlLoop(robot=robot, system0=s0, policy=policy, writer=writer, profile=profile, clock=clock,
-                       checkpoint=ck, threaded=False, settings=LoopSettings(rate_hz=RATE, episode_s=episode_s))
+    loop = ControlLoop(
+        robot=robot,
+        system0=s0,
+        policy=policy,
+        writer=writer,
+        profile=profile,
+        clock=clock,
+        checkpoint=ck,
+        threaded=False,
+        settings=LoopSettings(rate_hz=RATE, episode_s=episode_s),
+    )
     loop.setup()
     return robot, s0, loop, writer, path
 
@@ -130,8 +153,11 @@ class Opener:
         self.t, self.k, self.base = 0, 0, None
 
     def action_spec(self):
-        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute",
-                                            units="rad", components=self.names)])
+        return ActionSpec(
+            parts=[
+                ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=self.names)
+            ]
+        )
 
     def connect(self):
         pass
@@ -157,8 +183,17 @@ class FakeOpener(Opener):
 
 def test_a_collect_session_of_several_episodes_on_sim6_runs_end_to_end(tmp_path):
     p = Platform.ephemeral(tmp_path / "home")
-    out = collect_sim_session(p, SimWiring(control_hz=50.0), teleop=FakeOpener(), episodes=3, episode_s=2.5,
-                              workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True, threaded=False)
+    out = collect_sim_session(
+        p,
+        SimWiring(control_hz=50.0),
+        teleop=FakeOpener(),
+        episodes=3,
+        episode_s=2.5,
+        workspace_id=snap.LOCAL_WORKSPACE_ID,
+        allow_fakes=True,
+        sim_time=True,
+        threaded=False,
+    )
     assert out.stopped is None, out.stopped
     assert [e.end_reason for e in out.episodes] == ["finished"] * 3
     eps = Index(p.home / "index").episodes(out.session_id)
@@ -251,18 +286,24 @@ def test_the_home_path_stops_at_its_time_budget():
     assert len(path) == math.floor(HOME_MAX_S / 0.02) and SP.problems(path[-1])
 
 
-@pytest.mark.parametrize("kw", [dict(max_speed=(0.1,), max_step=(0.1, 0.1)),
-                                dict(max_speed=(0.1, float("nan")), max_step=(0.1, 0.1)),
-                                dict(max_speed=(0.1, 0.1), max_step=(0.0, 0.1)),
-                                dict(max_speed=(0.1, 0.1), max_step=(0.1, 0.1), max_s=0.0)])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(max_speed=(0.1,), max_step=(0.1, 0.1)),
+        dict(max_speed=(0.1, float("nan")), max_step=(0.1, 0.1)),
+        dict(max_speed=(0.1, 0.1), max_step=(0.0, 0.1)),
+        dict(max_speed=(0.1, 0.1), max_step=(0.1, 0.1), max_s=0.0),
+    ],
+)
 def test_a_home_path_without_limits_for_every_joint_is_refused(kw):
     with pytest.raises(ValueError):
         SP.path((1.0, 0.0), 0.5, 0.02, **kw)
 
 
 @pytest.mark.parametrize("model", ["sim6", "sim7"])
-def test_auto_home_on_a_slow_station_commands_nothing_faster_than_its_speed_limit_then_the_episode_starts(tmp_path,
-                                                                                                         model):
+def test_auto_home_on_a_slow_station_commands_nothing_faster_than_its_speed_limit_then_the_episode_starts(
+    tmp_path, model
+):
     arm = slots.create("robot", model, role=ROLE, control_hz=RATE)
     holds = Holds(arm.joint_names, arm.home_pose)  # the episode holds the start pose: only the home move moves
     robot, s0, loop, writer, path = bench(tmp_path, model, settings={"max_speed": 0.3}, episode_s=0.3, policy=holds)
@@ -325,8 +366,17 @@ def test_a_stale_hold_after_a_start_inside_the_slack_writes_nothing_past_a_limit
     s0.stop()
 
 
-@pytest.mark.parametrize("kw", [dict(speed=True), dict(period_s=True), dict(max_s=True),
-                                dict(max_speed=(True, 0.1)), dict(max_step=(0.1, True)), dict(max_speed=("1", 0.1))])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(speed=True),
+        dict(period_s=True),
+        dict(max_s=True),
+        dict(max_speed=(True, 0.1)),
+        dict(max_step=(0.1, True)),
+        dict(max_speed=("1", 0.1)),
+    ],
+)
 def test_a_home_path_refuses_a_bool_or_a_string_for_a_number(kw):
     args = dict(speed=0.5, period_s=0.02, max_speed=(0.1, 0.1), max_step=(0.1, 0.1), **{})
     args.update(kw)
@@ -367,8 +417,9 @@ def one_link(reading, x_hi=-0.001, cls=SoftLimitArm):
     arm = cls(joints=("a",), lo=-np.pi, hi=np.pi, clock=lambda: now[0] / 1e9)
     arm.connect()
     arm.q[:] = reading
-    limits = SafetyLimits.from_equipment(arm.equipment(), watchdog_s=0.5,
-                                         workspace=((-1.0, -1.0, -1.0), (x_hi, 1.0, 1.0)))
+    limits = SafetyLimits.from_equipment(
+        arm.equipment(), watchdog_s=0.5, workspace=((-1.0, -1.0, -1.0), (x_hi, 1.0, 1.0))
+    )
     s0 = System0(arm, limits, fk=lambda q: (float(np.sin(q[0])), 0.0, 0.0), clock_ns=lambda: now[0])
     grant_sim_slack(s0, ())
     return arm, s0
@@ -507,9 +558,17 @@ def test_collect_with_a_real_teleop_device_on_a_sim_arm_gives_no_slack(tmp_path)
     p = Platform.ephemeral(tmp_path / "home")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(System0, "__init__", spy)
-        out = collect_sim_session(p, SimWiring(control_hz=50.0), teleop=Opener(), episodes=3, episode_s=2.5,
-                                  workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, sim_time=True,
-                                  threaded=False)
+        out = collect_sim_session(
+            p,
+            SimWiring(control_hz=50.0),
+            teleop=Opener(),
+            episodes=3,
+            episode_s=2.5,
+            workspace_id=snap.LOCAL_WORKSPACE_ID,
+            allow_fakes=True,
+            sim_time=True,
+            threaded=False,
+        )
     s0 = made[-1]
     assert s0.limit_slack == 0.0 and not s0.rig_fake
     assert not s0.real and s0.teleop is None  # tokens and clocks keep their meaning: the device is in the rig only
@@ -539,6 +598,11 @@ def test_every_station_path_that_builds_system0_names_its_rig():
                 (named if calls(fn, "grant_sim_slack") else no_rig).append(where)
     assert sorted(no_rig) == ["safety/proof.py:fake_station"]
     assert "adapters/data_source/sim_generator.py:_system0" in named
-    assert sorted(named) == ["adapters/data_source/sim_generator.py:_system0", "agent/cell.py:run_plan_session",
-                             "rescue/escalation.py:run_rescue_session", "rescue/takeover.py:run_takeover_session",
-                             "station/collect.py:collect_sim_session", "station/loop.py:run_sim_session"]
+    assert sorted(named) == [
+        "adapters/data_source/sim_generator.py:_system0",
+        "agent/cell.py:run_plan_session",
+        "rescue/escalation.py:run_rescue_session",
+        "rescue/takeover.py:run_takeover_session",
+        "station/collect.py:collect_sim_session",
+        "station/loop.py:run_sim_session",
+    ]

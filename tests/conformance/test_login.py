@@ -1,4 +1,5 @@
 """Login conformance: anything not provably valid is refused; links work once; revoked tokens stop."""
+
 import pytest
 from harness import lacks, needs, slot_targets
 
@@ -17,8 +18,10 @@ def _inbox(adapter):
     """A declared email_link runs its section or fails: an adapter must hand its test a way to read the mail."""
     inbox = getattr(adapter, "inbox", None)
     if not callable(inbox):
-        pytest.fail(f"login:{adapter.ADAPTER_NAME} declares email_link but its for_conformance instance has no "
-                    "inbox(email) -> code, so the link cannot be tested")
+        pytest.fail(
+            f"login:{adapter.ADAPTER_NAME} declares email_link but its for_conformance instance has no "
+            "inbox(email) -> code, so the link cannot be tested"
+        )
     return inbox
 
 
@@ -58,10 +61,13 @@ def test_agent_keys(adapter):
         adapter.verify(key)
 
 
-@pytest.mark.parametrize("cap,call", [
-    ("email_link", lambda a: a.start_email_link("x@example.com")),
-    ("agent_keys", lambda a: a.issue_agent_key("agent:x")),
-])
+@pytest.mark.parametrize(
+    "cap,call",
+    [
+        ("email_link", lambda a: a.start_email_link("x@example.com")),
+        ("agent_keys", lambda a: a.issue_agent_key("agent:x")),
+    ],
+)
 def test_undeclared_capabilities_are_refused(adapter, cap, call):
     lacks(adapter, cap)
     with pytest.raises(Unsupported):

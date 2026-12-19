@@ -1,4 +1,5 @@
 """B09 live: calibrate an L2-bound twin of sim6 against a MuJoCo sim whose mass and friction it is not told."""
+
 import json
 import os
 import shutil
@@ -39,7 +40,12 @@ def test_the_hidden_sim_is_not_the_twins_scene(sim6_scene):
 def test_sim_is_deterministic_and_leaves_the_model_alone(trial_scene):
     t = real.trials(3, 0)[1]
     pristine = real._pristine()
-    before = (pristine.body_mass.copy(), pristine.geom_friction.copy(), float(pristine.opt.timestep), pristine.opt.gravity.copy())
+    before = (
+        pristine.body_mass.copy(),
+        pristine.geom_friction.copy(),
+        float(pristine.opt.timestep),
+        pristine.opt.gravity.copy(),
+    )
     a = real.simulate(real.real_values(), t)
     assert real.simulate(real.real_values(), t) == a
     twin = {k: v.value for k, v in trial_scene.values.items()}
@@ -60,8 +66,18 @@ def test_a_diverged_sim_is_an_error_not_a_number(force):
 
 def fit_seed(scene, seed, n=24, restarts=2):
     tr = real.trials(n, seed)
-    return sysid.identify(scene, real.simulate, specs(), tr, real.observe(tr, seed, noise_m=0.0005), seed=1, tolerance=0.01,
-                          noise_floor=0.0005, restarts=restarts, sim_config=real.effective_config)
+    return sysid.identify(
+        scene,
+        real.simulate,
+        specs(),
+        tr,
+        real.observe(tr, seed, noise_m=0.0005),
+        seed=1,
+        tolerance=0.01,
+        noise_floor=0.0005,
+        restarts=restarts,
+        sim_config=real.effective_config,
+    )
 
 
 def test_it_recovers_the_hidden_mass_and_friction_on_every_trial_seed_or_says_it_cannot(trial_scene):
@@ -76,7 +92,7 @@ def test_it_recovers_the_hidden_mass_and_friction_on_every_trial_seed_or_says_it
     for seed in (0,):
         r = fit_seed(trial_scene, seed)
         v = r.values()
-        near = (abs(v[MASS] / real.HIDDEN[MASS] - 1) <= 0.10 and abs(v[f"{FRIC}[2]"] / real.HIDDEN[FRIC][2] - 1) <= 0.10)
+        near = abs(v[MASS] / real.HIDDEN[MASS] - 1) <= 0.10 and abs(v[f"{FRIC}[2]"] / real.HIDDEN[FRIC][2] - 1) <= 0.10
         if r.usable:
             assert near, f"seed {seed}: usable but {v}"
             assert r.within_tolerance and r.elapsed_s < sysid.MAX_SECONDS
@@ -127,7 +143,9 @@ def test_calibrate_says_how_to_set_a_time_step_it_can_run_and_the_way_works(tmp_
     run("twin", "build", "sim6")
     r = run("twin", "calibrate", "sim6")
     assert r.exit_code == 1 and "between 0.0001 and 0.0005 s" in r.output, r.output
-    assert "rplat twin standin sim6 --out DIR" in r.output and "rplat twin measure sim6 DIR/measurement.json" in r.output
+    assert (
+        "rplat twin standin sim6 --out DIR" in r.output and "rplat twin measure sim6 DIR/measurement.json" in r.output
+    )
     assert '"physics.timestep_s": 0.0005' in r.output
     step = tmp_path / "step.json"
     step.write_text(json.dumps({"ref": "stand-in step", "values": {"physics.timestep_s": 0.0005}}))
@@ -169,8 +187,11 @@ def test_the_trials_run_the_scenes_own_gravity_and_time_step(tmp_path):
     """check_scene through the CLI: a twin measured with another gravity and step runs its trials with them."""
     _stand, _wd = _measured(tmp_path)
     p = tmp_path / "phys.json"
-    p.write_text(json.dumps({"ref": "bench-g", "values": {"physics.gravity_mps2": [0.0, 0.0, -9.7],
-                                                          "physics.timestep_s": 0.0004}}))
+    p.write_text(
+        json.dumps(
+            {"ref": "bench-g", "values": {"physics.gravity_mps2": [0.0, 0.0, -9.7], "physics.timestep_s": 0.0004}}
+        )
+    )
     assert run("twin", "measure", "sim6", str(p)).exit_code == 0
     r = run("--json", "twin", "calibrate", "sim6", "--trials", "12", "--restarts", "0")
     out = json.loads(r.output)
@@ -190,10 +211,17 @@ def test_measure_cli_refuses_bad_files_and_leaves_the_scene_alone(tmp_path):
     run("twin", "build", "sim6")
     f = _workdir(tmp_path) / "scene.yaml"
     before = f.read_text()
-    for body in ('{"ref": "r", "values": {"geometry.ball.radius_m": NaN}}', '{"ref": "r", "values": {"geometry.nope": 1}}',
-                 '{"ref": "", "values": {"geometry.ball.radius_m": 0.02}}', '{"values": {"geometry.ball.radius_m": 0.02}}',
-                 '{"ref": "r", "values": {"geometry.ball.radius_m": true}}', '{"ref": "r", "values": {"geometry.ball.radius_m": "0.02"}}',
-                 '{"ref": "r", "values": {"geometry.table.pos_m": 0.1}}', "[]", "not json"):
+    for body in (
+        '{"ref": "r", "values": {"geometry.ball.radius_m": NaN}}',
+        '{"ref": "r", "values": {"geometry.nope": 1}}',
+        '{"ref": "", "values": {"geometry.ball.radius_m": 0.02}}',
+        '{"values": {"geometry.ball.radius_m": 0.02}}',
+        '{"ref": "r", "values": {"geometry.ball.radius_m": true}}',
+        '{"ref": "r", "values": {"geometry.ball.radius_m": "0.02"}}',
+        '{"ref": "r", "values": {"geometry.table.pos_m": 0.1}}',
+        "[]",
+        "not json",
+    ):
         p = tmp_path / "m.json"
         p.write_text(body)
         assert run("twin", "measure", "sim6", str(p)).exit_code == 1, body
@@ -221,7 +249,9 @@ def l2_template(tmp_path_factory):
         steps["measure"] = run("twin", "measure", "sim6", str(stand / "measurement.json"))
         solves, plain = [], sysid.least_squares
 
-        def counted(fun, x0, *a, **k):  # evaluations per optimizer run: residual calls plus one per parameter per Jacobian
+        def counted(
+            fun, x0, *a, **k
+        ):  # evaluations per optimizer run: residual calls plus one per parameter per Jacobian
             r = plain(fun, x0, *a, **k)
             solves.append(int(r.nfev) + int(r.njev) * len(x0))
             return r
@@ -262,7 +292,10 @@ def test_live_proof_build_measure_calibrate_gates_reach_l2_and_allow_an_l2_decis
     res = sysid.SysIdResult.from_json(next((l2_template[0] / "home").rglob("sysid.json")).read_text())
     for x, se, truth in zip(res.fitted, res.std_err, (real.HIDDEN[MASS], real.HIDDEN[FRIC][2])):
         assert abs(x / truth - 1) <= 0.10 and abs(x - truth) <= 4 * se
-    assert out["trials_ran_with"] == {"physics.timestep_s": real.REAL_TIMESTEP_S, "physics.gravity_mps2": [0.0, 0.0, -9.81]}
+    assert out["trials_ran_with"] == {
+        "physics.timestep_s": real.REAL_TIMESTEP_S,
+        "physics.gravity_mps2": [0.0, 0.0, -9.81],
+    }
     assert "stale" not in "".join(out["status"]["to_reach_next"].get("L2", [])) and out["status"]["stale_gates"] == []
     assert out["status"]["to_reach_next"]["L2"] == ["geometry gate not passed", "contact gate not passed"]
     assert st["contact_first"].exit_code == 1  # order
@@ -277,7 +310,10 @@ def test_live_proof_build_measure_calibrate_gates_reach_l2_and_allow_an_l2_decis
 
 #: the CLI's default fit (seed 1, 24 pushes, 3 restarts) before CHI-996 loosened the stopping setting: about 65
 #: evaluations per start (54, 67, 49, 82 at load 3.8), these values and error bars
-BEFORE_FTOL = {"fitted": (0.034139719344916594, 0.01975258554214612), "std_err": (0.0004991353234541972, 0.0009549825041833127)}
+BEFORE_FTOL = {
+    "fitted": (0.034139719344916594, 0.01975258554214612),
+    "std_err": (0.0004991353234541972, 0.0009549825041833127),
+}
 
 
 def test_calibrate_needs_well_under_65_evaluations_per_start_for_the_same_fit(l2_template):
@@ -363,10 +399,16 @@ def test_hand_written_contact_evidence_is_still_judged_as_given(tmp_path):
     assert json.loads(run("--json", "twin", "status", "sim6").output)["gate_sources"]["contact"] == "hand-written"
 
 
-@pytest.mark.parametrize("edit,match", [
-    (lambda sc: sc.with_value(MASS, 0.09, "measured", "different-mass"), "physics.ball.mass_kg is 0.09 in this scene"),
-    (lambda sc: sc.with_value(MASS, sc.get(MASS), "measured", "different-source"), "comes from measured"),
-])
+@pytest.mark.parametrize(
+    "edit,match",
+    [
+        (
+            lambda sc: sc.with_value(MASS, 0.09, "measured", "different-mass"),
+            "physics.ball.mass_kg is 0.09 in this scene",
+        ),
+        (lambda sc: sc.with_value(MASS, sc.get(MASS), "measured", "different-source"), "comes from measured"),
+    ],
+)
 def test_relabelled_contact_evidence_is_refused_through_the_cli(tmp_path, l2_template, edit, match):
     """check_replay through the CLI: edit the scene, rerun geometry, put the new digest in the old evidence."""
     stand, wd = _l2(tmp_path, l2_template)

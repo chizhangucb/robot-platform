@@ -7,6 +7,7 @@ a generator stayed armed across each ``yield`` while its caller ran. Now both ar
 control loop's contract: latch first, hold on any exception, off the main thread only under a main thread scope,
 one episode at a time. Each test failed on db4f7c8 unless its docstring says it is a guard.
 """
+
 import json
 import os
 import signal
@@ -107,10 +108,12 @@ def _off_main(fn):
 def test_off_the_main_thread_with_no_stop_path_nothing_arms(monkeypatch, what):
     where = proof if what == "proof" else s0mod
     made = _spy(monkeypatch, where)
-    run = {"replay": lambda: sg.replay_actions({"seed": 0}, ACTIONS),
-           "rollouts": lambda: list(sg.iter_rollouts([0], steps=6)),
-           "recorded_start": lambda: sg.recorded_start({"seed": 0}, asset_pins={ASSET: assets.pins().get(ASSET)}),
-           "proof": lambda: proof.live(hz=200.0, ticks=10, watchdog_s=0.5)}[what]
+    run = {
+        "replay": lambda: sg.replay_actions({"seed": 0}, ACTIONS),
+        "rollouts": lambda: list(sg.iter_rollouts([0], steps=6)),
+        "recorded_start": lambda: sg.recorded_start({"seed": 0}, asset_pins={ASSET: assets.pins().get(ASSET)}),
+        "proof": lambda: proof.live(hz=200.0, ticks=10, watchdog_s=0.5),
+    }[what]
     box = _off_main(run)
     assert box.get("error") == "NoStopPath", box
     assert "no stop handler is in place" in box["message"]
@@ -170,12 +173,23 @@ SIGTERM_SCRIPT = textwrap.dedent("""
 def test_sigterm_during_a_sim_replay_latches_and_ends_it_like_a_ctrl_c():
     """SIGTERM at its default action, no ``as_interrupt``: latched first, then the replay ends with ``Terminated``
     (an interrupt) and the process goes on to report it. Before, the process was killed with nothing latched."""
-    r = subprocess.run([sys.executable, "-c", SIGTERM_SCRIPT], capture_output=True, text=True, timeout=120,
-                       cwd=Path(__file__).resolve().parents[2])
+    r = subprocess.run(
+        [sys.executable, "-c", SIGTERM_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+    )
     assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
     out = json.loads(r.stdout.strip().splitlines()[-1])
-    assert out == {"ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
-                   "reason": "operator stop: SIGTERM", "armed": False, "writes": 4}, out
+    assert out == {
+        "ended": "Terminated",
+        "exit_code": 128 + signal.SIGTERM,
+        "latched": True,
+        "reason": "operator stop: SIGTERM",
+        "armed": False,
+        "writes": 4,
+    }, out
 
 
 def test_a_held_block_alone_keeps_sigterm_default_action():
@@ -228,12 +242,23 @@ def test_sigterm_while_the_scope_puts_its_handler_in_ends_the_run_like_a_ctrl_c(
     """A SIGTERM or SIGHUP that lands once the scope's handler is in, before the scope is done going in: latched,
     nothing armed, and the run ends with ``Terminated``. Before, the scope took it for the default action and the
     process was killed on the way in."""
-    r = subprocess.run([sys.executable, "-c", WINDOW_SCRIPT, sig], capture_output=True, text=True, timeout=60,
-                       cwd=Path(__file__).resolve().parents[2])
+    r = subprocess.run(
+        [sys.executable, "-c", WINDOW_SCRIPT, sig],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
     assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
     out = json.loads(r.stdout.strip().splitlines()[-1])
-    assert out == {"ended": "Terminated", "exit_code": 128 + getattr(signal, sig), "shot": True, "latched": True,
-                   "armed": False, "writes": 0}, out
+    assert out == {
+        "ended": "Terminated",
+        "exit_code": 128 + getattr(signal, sig),
+        "shot": True,
+        "latched": True,
+        "armed": False,
+        "writes": 0,
+    }, out
 
 
 FINALIZER_SCRIPT = textwrap.dedent("""
@@ -273,17 +298,28 @@ def test_a_sigterm_dropped_inside_a_finalizer_still_ends_the_run_at_the_scope_en
     """Round 1: the converted SIGTERM raised inside a ``__del__`` (or rplat's own weakref hooks) was dropped by
     Python, so the scope ended normally and the process lived on with rc 0 (main: killed, 143). The latch held;
     now the scope's end raises ``Terminated`` again. Failed on 1744f71."""
-    r = subprocess.run([sys.executable, "-c", FINALIZER_SCRIPT], capture_output=True, text=True, timeout=60,
-                       cwd=Path(__file__).resolve().parents[2])
+    r = subprocess.run(
+        [sys.executable, "-c", FINALIZER_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
     assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
     out = json.loads(r.stdout.strip().splitlines()[-1])
-    assert out == {"body_ran_on": True, "ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
-                   "armed": False}, out
+    assert out == {
+        "body_ran_on": True,
+        "ended": "Terminated",
+        "exit_code": 128 + signal.SIGTERM,
+        "latched": True,
+        "armed": False,
+    }, out
 
 
 AS_INTERRUPT_FINALIZER_SCRIPT = FINALIZER_SCRIPT.replace(
-    "with stop_signals.armed(s0, what=\"probe\"):",
-    "with stop_signals.as_interrupt(), stop_signals.armed(s0, what=\"probe\"):")
+    'with stop_signals.armed(s0, what="probe"):',
+    'with stop_signals.as_interrupt(), stop_signals.armed(s0, what="probe"):',
+)
 
 
 def test_under_as_interrupt_a_sigterm_dropped_inside_a_finalizer_still_ends_the_run():
@@ -291,12 +327,22 @@ def test_under_as_interrupt_a_sigterm_dropped_inside_a_finalizer_still_ends_the_
     first, so its handler was not the one round 1 kept: a SIGTERM inside a finalizer was still lost there (the sync
     worker kept running). Failed on 1f6072d."""
     assert AS_INTERRUPT_FINALIZER_SCRIPT != FINALIZER_SCRIPT
-    r = subprocess.run([sys.executable, "-c", AS_INTERRUPT_FINALIZER_SCRIPT], capture_output=True, text=True,
-                       timeout=60, cwd=Path(__file__).resolve().parents[2])
+    r = subprocess.run(
+        [sys.executable, "-c", AS_INTERRUPT_FINALIZER_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
     assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
     out = json.loads(r.stdout.strip().splitlines()[-1])
-    assert out == {"body_ran_on": True, "ended": "Terminated", "exit_code": 128 + signal.SIGTERM, "latched": True,
-                   "armed": False}, out
+    assert out == {
+        "body_ran_on": True,
+        "ended": "Terminated",
+        "exit_code": 128 + signal.SIGTERM,
+        "latched": True,
+        "armed": False,
+    }, out
 
 
 def test_a_library_hook_chaining_to_ours_never_loops():

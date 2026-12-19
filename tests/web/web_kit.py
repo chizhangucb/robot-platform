@@ -1,4 +1,5 @@
 """Helpers for the web app tests: the seeded site, signing in through the sign-in pages."""
+
 from __future__ import annotations
 
 import re
@@ -44,8 +45,12 @@ def sign_in(c: Any, login: Any, email: str) -> Any:
     r = c.post("/web/login", data={"email": email}, headers={**HTML, "origin": ORIGIN})
     assert r.status_code == 200, r.text
     ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
-    r = c.post("/web/login/code", data={"challenge": ch, "code": login.inbox(email), "email": email},
-               headers={**HTML, "origin": ORIGIN}, follow_redirects=False)
+    r = c.post(
+        "/web/login/code",
+        data={"challenge": ch, "code": login.inbox(email), "email": email},
+        headers={**HTML, "origin": ORIGIN},
+        follow_redirects=False,
+    )
     assert r.status_code == 303, r.text
     return r
 
@@ -65,8 +70,10 @@ def build_site(home: Path, allow_fakes: bool = True) -> Site:
     tok = login._issue(Identity(subject=owner.login_subject, kind="person")).token
     sim6 = next(s.id for s in plat.meta.find(Station, name="sim6") if s.workspace_id == WS)
     access = app.state.access
-    for email, roles, stations in (("eng@example.com", ["engineer", "operator"], [sim6]),
-                                   ("op@example.com", ["operator"], [sim6])):
+    for email, roles, stations in (
+        ("eng@example.com", ["engineer", "operator"], [sim6]),
+        ("op@example.com", ["operator"], [sim6]),
+    ):
         if not any(m.login_subject == f"email:{email}" for m in plat.meta.find(Member)):
             access.add_member(tok, WS, email=email, roles=roles, station_ids=stations)
     login.revoke(tok)

@@ -1,4 +1,5 @@
 """The pipeline steps: trim idle, curate, mix, split. Each is pure, accounts for every input, and drops the invalid."""
+
 import pytest
 from dataset_helpers import EpSpec, World
 
@@ -62,14 +63,25 @@ def test_trim_idle_drops_an_episode_whose_raw_file_it_was_not_given(world):
 
 
 def episode(**kw):
-    base = dict(workspace_id=new_id("ws"), session_id=new_id("ses"), station_id=new_id("sta"), index=0,
-                num_frames=20, source="sim")
+    base = dict(
+        workspace_id=new_id("ws"),
+        session_id=new_id("ses"),
+        station_id=new_id("sta"),
+        index=0,
+        num_frames=20,
+        source="sim",
+    )
     return Episode(**(base | kw))
 
 
 def test_curate_applies_each_rule_and_names_it():
-    eps = [episode(index=0, outcome="success"), episode(index=1, outcome="failure"), episode(index=2, num_frames=2, outcome="success"),
-           episode(index=3, outcome="success", validity_flags=("incomplete",)), episode(index=4, source="real", outcome="success")]
+    eps = [
+        episode(index=0, outcome="success"),
+        episode(index=1, outcome="failure"),
+        episode(index=2, num_frames=2, outcome="success"),
+        episode(index=3, outcome="success", validity_flags=("incomplete",)),
+        episode(index=4, source="real", outcome="success"),
+    ]
     out = step("curate").run(eps, {"outcomes": ["success"], "min_frames": 5, "sources": ["sim"]})
     assert out.kept == (eps[0].id,)
     assert "outcome failure" in out.dropped[eps[1].id] and "fewer than 5" in out.dropped[eps[2].id]

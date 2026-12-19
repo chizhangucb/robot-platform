@@ -1,4 +1,5 @@
 """Lesson: motion needs a person's start at the bench (ADR 0005). Start tokens are single use and expire."""
+
 import time
 
 import pytest
@@ -20,8 +21,14 @@ def test_a_real_arm_does_not_start_without_a_token_and_a_token_starts_it_once():
     with pytest.raises(GateRefused, match="start token"):
         s0.start()
     now = time.time_ns()
-    tok = StartToken(workspace_id=ws, station_id=sta, member_id=new_id("mem"), method="station_button",
-                     issued_at_ns=now - 1, expires_at_ns=now + 30_000_000_000)
+    tok = StartToken(
+        workspace_id=ws,
+        station_id=sta,
+        member_id=new_id("mem"),
+        method="station_button",
+        issued_at_ns=now - 1,
+        expires_at_ns=now + 30_000_000_000,
+    )
     s0.start(tok)
     s0.stop()
     with pytest.raises(GateRefused, match="already used"):

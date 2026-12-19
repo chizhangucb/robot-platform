@@ -1,4 +1,5 @@
 """Review round 1 probes on PR 15, each kept as a test: writes outside limits or while latched, via the public API."""
+
 import threading
 import time
 
@@ -51,6 +52,7 @@ def inside(r, lim):
 
 def test_a_hold_from_another_thread_during_a_slow_start_cancels_it():
     """probe2 R2: hold() gave up on the lock while start() was in bus I/O; 3 commands went out latched."""
+
     class SlowTorque(FakeArm):
         FAKE = True
 
@@ -120,6 +122,7 @@ def test_a_stop_from_a_real_thread_while_start_reads_the_arm():
 
 def test_a_hold_during_a_stuck_write_stops_every_later_write():
     """hold() cannot take the lock while a write is stuck: it sets the latch, and no write starts after it."""
+
     class StuckBus(FakeArm):
         FAKE = True
         stuck = False
@@ -177,6 +180,7 @@ def test_step_arrays_are_the_callers_own_copies():
 
 def test_an_adapter_converting_units_in_place_changes_nothing_in_system_0():
     """probe2 R3 and h2: rad to ticks in place inside act(); the next write went to 325 rad."""
+
     class TicksArm(FakeArm):
         FAKE = True
 
@@ -292,6 +296,7 @@ def test_scene_reset_goes_through_system_0_and_never_on_a_real_arm():
 
     class BenchArm(FakeArm):
         """Real."""
+
     b = fake_arm(BenchArm)
     real = System0(b, limits(b), station_id=new_id("sta"), workspace_id=new_id("ws"))
     with pytest.raises(Exception, match="not reset by teleport"):
@@ -372,11 +377,18 @@ def test_two_system_0s_at_one_station_share_one_token_and_one_latch():
 
     sta, ws = new_id("sta"), new_id("ws")
     now = time.time_ns()
-    tok = StartToken(workspace_id=ws, station_id=sta, member_id=new_id("mem"), method="station_button",
-                     issued_at_ns=now - 1, expires_at_ns=now + 30_000_000_000)
+    tok = StartToken(
+        workspace_id=ws,
+        station_id=sta,
+        member_id=new_id("mem"),
+        method="station_button",
+        issued_at_ns=now - 1,
+        expires_at_ns=now + 30_000_000_000,
+    )
 
     class BenchArm(FakeArm):
         """Real."""
+
     a = fake_arm(BenchArm)
     b = fake_arm(BenchArm, role="follower")
     s_a = System0(a, limits(a), station_id=sta, workspace_id=ws)

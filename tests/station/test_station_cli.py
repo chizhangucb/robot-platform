@@ -1,4 +1,5 @@
 """`rplat station`: enroll, snapshot prints the hash, check is pass or a named block, restore."""
+
 import json
 import re
 
@@ -89,8 +90,24 @@ def test_a_skip_needs_a_reason_and_a_member_and_is_recorded(home):
     cfg.write_text(SWAP_YAML)
     bad = run("station", "check", "sim6", "-c", str(cfg), "--skip", "identity")
     assert bad.exit_code == 2
-    r = run("--json", "station", "check", "sim6", "-c", str(cfg), "--skip", "identity", "--skip", "reference_image",
-            "--skip", "snapshot", "--reason", "recabling", "--by", "mem_00000000000000aa")
+    r = run(
+        "--json",
+        "station",
+        "check",
+        "sim6",
+        "-c",
+        str(cfg),
+        "--skip",
+        "identity",
+        "--skip",
+        "reference_image",
+        "--skip",
+        "snapshot",
+        "--reason",
+        "recabling",
+        "--by",
+        "mem_00000000000000aa",
+    )
     out = json.loads(r.output)
     assert r.exit_code == 0 and out["passed"] and len(out["exceptions"]) == 3
     assert run("station", "check", "sim6", "--skip", "nonsense", "--reason", "x", "--by", "m").exit_code == 2
@@ -102,7 +119,8 @@ def test_restore_puts_the_file_back_in_one_command(home):
 
     run("station", "enroll", "sim6")
     SimCalibrationDevice(cli_sim6_folder(home / "home") / "device").write_calibration(
-        "follower", {"joint_offsets": [0.2] * 6, "gripper_scale": 1.0})
+        "follower", {"joint_offsets": [0.2] * 6, "gripper_scale": 1.0}
+    )
     bad = run("station", "check", "sim6")
     assert bad.exit_code == 1 and "calibration" in bad.output
     r = run("station", "restore", "sim6", "--role", "follower")

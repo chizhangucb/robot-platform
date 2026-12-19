@@ -1,4 +1,5 @@
 """The membership log's commit point is a compare-and-set on the Workspace record (ADR 0013), on both stores."""
+
 import json
 from datetime import datetime, timezone
 
@@ -47,6 +48,7 @@ def test_two_committers_that_both_read_the_version_one_wins(meta, monkeypatch):
             if isinstance(record, Event) and record.type == LOG_TYPE:
                 record = Event.model_validate({**record.model_dump(), "created_at": stamp})
             return put(record)
+
         monkeypatch.setattr(store, "put", stamped)
     removal, unrelated = _removal(meta, m), Plan("unrelated")
     unrelated.event("unrelated")
@@ -57,6 +59,7 @@ def test_two_committers_that_both_read_the_version_one_wins(meta, monkeypatch):
         if isinstance(record, Workspace) and "b" not in results:
             results["b"] = b.commit(ws.id, v, unrelated)
         return set_pointer(record, version)
+
     monkeypatch.setattr(meta, "put_expecting", race)
     results["a"] = a.commit(ws.id, v, removal)
     assert results == {"a": False, "b": True}
@@ -100,6 +103,7 @@ def test_a_removal_whose_process_dies_after_commit_holds_for_the_next_reader(tmp
 
     def die(*_):
         raise Died
+
     monkeypatch.setattr(a, "_committed", die)
     with pytest.raises(Died):
         a.remove_member(owner, ws, mid)
@@ -124,6 +128,7 @@ def _as_v3(meta, ws_id):
     from sqlalchemy import update
 
     from rplat.adapters.meta._sql import Row
+
     with meta.engine.begin() as c:
         old = json.loads(c.execute(Row.__table__.select().where(Row.kind == "workspace", Row.id == ws_id)).first().body)
         old.pop("membership_entry")

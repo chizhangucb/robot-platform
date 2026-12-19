@@ -7,6 +7,7 @@
   max speed fails (the round 1 live finding passed one that the real run clamped), the first offending row named;
   one near the limit passes with a warning that submit and review show.
 """
+
 from __future__ import annotations
 
 import os
@@ -51,12 +52,23 @@ def test_a_dry_run_whose_audit_hook_was_refused_fails_and_runs_nothing(tmp_path)
             print(r.ok, r.reason)
         print("built", len(built))
     """)
-    out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120,
-                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
     assert out.returncode == 0, out.stderr
     lines = out.stdout.strip().splitlines()
-    assert lines[:2] == ["False the tripwires are not in place: the dry run's audit hook did not see its own probe "
-                         "(a hook already in this process may refuse new ones); nothing ran"] * 2
+    assert (
+        lines[:2]
+        == [
+            "False the tripwires are not in place: the dry run's audit hook did not see its own probe "
+            "(a hook already in this process may refuse new ones); nothing ran"
+        ]
+        * 2
+    )
     assert lines[2] == "built 0" and not target.exists()
 
 
@@ -108,15 +120,28 @@ def test_the_row_check_is_system_0s_own_arithmetic():
     s0 = System0(robot, lim, clock_ns=clock)
     s0.start()
     try:
-        arm = D.VirtualArm(names=lim.joint_order, lo=tuple(map(float, lim.lo)), hi=tuple(map(float, lim.hi)),
-                           max_step=tuple(map(float, lim.max_step)), max_speed=tuple(map(float, lim.max_speed)),
-                           start=tuple(float(x) for x in robot.observe().joints), dt=1 / 30, steps_per_call=5,
-                           max_rows=100, tick_ns=tick)
+        arm = D.VirtualArm(
+            names=lim.joint_order,
+            lo=tuple(map(float, lim.lo)),
+            hi=tuple(map(float, lim.hi)),
+            max_step=tuple(map(float, lim.max_step)),
+            max_speed=tuple(map(float, lim.max_speed)),
+            start=tuple(float(x) for x in robot.observe().joints),
+            dt=1 / 30,
+            steps_per_call=5,
+            max_rows=100,
+            tick_ns=tick,
+        )
         rng = np.random.default_rng(7)
         prev = np.asarray(arm.start)
         budget = np.minimum(np.asarray(arm.max_step), np.asarray(arm.max_speed) * tick * 1e-9)
-        moves = [budget, budget * (1 + 1e-12), budget * (1 - 1e-12), np.asarray(arm.max_step),
-                 *(budget * rng.uniform(-1.3, 1.3, size=len(budget)) for _ in range(40))]
+        moves = [
+            budget,
+            budget * (1 + 1e-12),
+            budget * (1 - 1e-12),
+            np.asarray(arm.max_step),
+            *(budget * rng.uniform(-1.3, 1.3, size=len(budget)) for _ in range(40)),
+        ]
         seen = set()
         for mv in moves:
             row = prev + mv
@@ -148,26 +173,44 @@ def test_a_motion_at_the_stations_max_speed_fails_the_dry_run_with_its_first_row
     the real run clamped it. System 0 counts a tick of 33333333 ns, so 0.1 rad in one tick is over its speed."""
     prof = enrolled.snap.safety_profile
     vmax = prof["max_speed"][prof["joint_order"].index("follower/shoulder_pan")]
-    with pytest.raises(M.MotionRefused, match=r"the dry run failed: row 0 \(call 1\): follower/shoulder_pan moves "
-                                              r"0\.1\d* in one tick of 33333333 ns, more than the station's "
-                                              r"max_speed 3 allows \(0\.09999999\d*\): System 0 would clamp it "
-                                              r"\(speed\)"):
+    with pytest.raises(
+        M.MotionRefused,
+        match=r"the dry run failed: row 0 \(call 1\): follower/shoulder_pan moves "
+        r"0\.1\d* in one tick of 33333333 ns, more than the station's "
+        r"max_speed 3 allows \(0\.09999999\d*\): System 0 would clamp it "
+        r"\(speed\)",
+    ):
         submit(_source(enrolled.start, vmax))
     assert not platform.blob.list(M.BLOB_PREFIX)
 
 
-def test_a_motion_near_the_limit_passes_with_a_warning_in_submit_and_review(platform, wiring, agent_key, enrolled,
-                                                                            owner):
+def test_a_motion_near_the_limit_passes_with_a_warning_in_submit_and_review(
+    platform, wiring, agent_key, enrolled, owner
+):
     from _helpers.agent_motion_kit import EPISODE_S, NO_AGENT
 
-    r = M.submit(platform, wiring, _source(enrolled.start, 2.7), key=agent_key, workspace_id=WS, allow_fakes=True,
-                 episode_s=EPISODE_S)
+    r = M.submit(
+        platform,
+        wiring,
+        _source(enrolled.start, 2.7),
+        key=agent_key,
+        workspace_id=WS,
+        allow_fakes=True,
+        episode_s=EPISODE_S,
+    )
     assert r["dry_run"]["ok"] and r["dry_run"]["near_limit"] and 0.89 < r["dry_run"]["peak_limit_use"] < 0.91
     assert D.warning(r["dry_run"]).startswith("warning: its fastest row uses 90% of what System 0 lets through")
     text = M.render_artifact(M.show(platform, r["sha256"], workspace_id=WS))
     assert "warning: its fastest row uses 90%" in text
-    slow = M.submit(platform, wiring, _source(enrolled.start, 0.5), key=agent_key, workspace_id=WS,
-                    allow_fakes=True, episode_s=EPISODE_S)
+    slow = M.submit(
+        platform,
+        wiring,
+        _source(enrolled.start, 0.5),
+        key=agent_key,
+        workspace_id=WS,
+        allow_fakes=True,
+        episode_s=EPISODE_S,
+    )
     assert not slow["dry_run"]["near_limit"] and D.warning(slow["dry_run"]) is None
     assert "warning" not in M.render_artifact(M.show(platform, slow["sha256"], workspace_id=WS))
     M.review(platform, r["sha256"], member_id=owner, workspace_id=WS, approve=True, env=NO_AGENT)
@@ -178,10 +221,12 @@ def test_a_run_reports_the_rows_system_0_clamped(platform, wiring, agent_key, en
     from _helpers.agent_motion_kit import EPISODE_S, NO_AGENT, source
 
     st = enrolled.start
-    zig = source(st, waypoints=[[st[0] + 0.3, *st[1:]], [st[0] - 0.3, *st[1:]], [st[0] + 0.3, *st[1:]], list(st)],
-                 speed=2.4)
-    sha = M.submit(platform, wiring, zig, key=agent_key, workspace_id=WS, allow_fakes=True,
-                   episode_s=EPISODE_S)["sha256"]
+    zig = source(
+        st, waypoints=[[st[0] + 0.3, *st[1:]], [st[0] - 0.3, *st[1:]], [st[0] + 0.3, *st[1:]], list(st)], speed=2.4
+    )
+    sha = M.submit(platform, wiring, zig, key=agent_key, workspace_id=WS, allow_fakes=True, episode_s=EPISODE_S)[
+        "sha256"
+    ]
     M.review(platform, sha, member_id=owner, workspace_id=WS, approve=True, env=NO_AGENT)
     out = run(sha)
     d = out.to_dict()

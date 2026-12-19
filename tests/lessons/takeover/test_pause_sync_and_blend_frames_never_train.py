@@ -1,5 +1,6 @@
 """Lesson (frame provenance): control source and phase on every frame; pause, sync and blend frames never train,
 the person's takeover frames do."""
+
 from takeover_kit import ROLE, ScriptedOperator, rig, ticks
 
 from rplat.data.loader import read_tracks
@@ -7,8 +8,12 @@ from rplat.schema.vocab import NON_TRAINING_PHASES
 
 WANT = {
     "autonomous": {"policy", "scripted_skill"},  # scripted_skill: the auto-home tick before the episode opens
-    "sync": {"scripted_skill"}, "pause": {"scripted_skill"}, "blend": {"human", "policy"},
-    "takeover_start": {"human"}, "correcting": {"human"}, "handback": {"human"},
+    "sync": {"scripted_skill"},
+    "pause": {"scripted_skill"},
+    "blend": {"human", "policy"},
+    "takeover_start": {"human"},
+    "correcting": {"human"},
+    "handback": {"human"},
 }
 
 

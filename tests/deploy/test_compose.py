@@ -5,6 +5,7 @@ temporary folder), and builds the server's config and stores from the environmen
 ``docker compose config`` runs when the docker CLI is here and is skipped, by name, when it is not. The stack itself
 runs in ``test_onprem_live.py``.
 """
+
 from __future__ import annotations
 
 import json
@@ -18,25 +19,52 @@ from urllib.parse import urlsplit
 
 import pytest
 import urllib3  # noqa: F401  imported here, not in a test: its import probes IPv6 with a socket, which tests may not open
-from deploy_kit import (COMPOSE, DEPLOY, ROOT, SECRETS, compose, fresh_secrets, script, service_env, write_env,
-                        write_secrets)
+from deploy_kit import (
+    COMPOSE,
+    DEPLOY,
+    ROOT,
+    SECRETS,
+    compose,
+    fresh_secrets,
+    script,
+    service_env,
+    write_env,
+    write_secrets,
+)
 
 DIGEST = re.compile(r"^(?P<name>[a-z0-9./-]+):(?P<tag>[A-Za-z0-9._-]+)@sha256:[0-9a-f]{64}$")
 #: where each pulled image comes from: Docker's official library, or the project's own published image
 SOURCES = {"postgres": "postgres", "gateway": "nginx"}
 #: environment variables that would carry a secret's value; none may be set on any service
-SECRET_VARS = {"POSTGRES_PASSWORD", "GARAGE_RPC_SECRET", "GARAGE_DEFAULT_ACCESS_KEY", "GARAGE_DEFAULT_SECRET_KEY",
-               "GARAGE_ACCESS_KEY_ID", "GARAGE_SECRET_ACCESS_KEY", "GARAGE_ADMIN_TOKEN", "GARAGE_METRICS_TOKEN",
-               "RPLAT_PG_PASSWORD", "RPLAT_S3_ACCESS_KEY_ID", "RPLAT_S3_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID",
-               "AWS_SECRET_ACCESS_KEY", "PGPASSWORD"}
+SECRET_VARS = {
+    "POSTGRES_PASSWORD",
+    "GARAGE_RPC_SECRET",
+    "GARAGE_DEFAULT_ACCESS_KEY",
+    "GARAGE_DEFAULT_SECRET_KEY",
+    "GARAGE_ACCESS_KEY_ID",
+    "GARAGE_SECRET_ACCESS_KEY",
+    "GARAGE_ADMIN_TOKEN",
+    "GARAGE_METRICS_TOKEN",
+    "RPLAT_PG_PASSWORD",
+    "RPLAT_S3_ACCESS_KEY_ID",
+    "RPLAT_S3_SECRET_ACCESS_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "PGPASSWORD",
+}
 #: which secret files each service is handed, and no other
-NEEDS = {"preflight": set(SECRETS), "postgres": {"postgres_password"},
-         "garage": {"garage_rpc_secret", "s3_access_key_id", "s3_secret_access_key"},
-         "server": {"postgres_password", "s3_access_key_id", "s3_secret_access_key"},
-         "station": {"postgres_password", "s3_access_key_id", "s3_secret_access_key"}, "gateway": set()}
+NEEDS = {
+    "preflight": set(SECRETS),
+    "postgres": {"postgres_password"},
+    "garage": {"garage_rpc_secret", "s3_access_key_id", "s3_secret_access_key"},
+    "server": {"postgres_password", "s3_access_key_id", "s3_secret_access_key"},
+    "station": {"postgres_password", "s3_access_key_id", "s3_secret_access_key"},
+    "gateway": set(),
+}
 
 
 # ---------- images ----------
+
 
 def test_every_pulled_image_is_pinned_by_version_and_digest():
     services = compose()["services"]
@@ -83,6 +111,7 @@ def test_built_images_come_from_the_repo_dockerfile_whose_bases_are_pinned():
 
 # ---------- networks ----------
 
+
 def test_only_the_gateway_has_a_route_out_and_it_holds_no_secret():
     c = compose()
     assert c["networks"]["backend"] == {"internal": True}
@@ -115,6 +144,7 @@ def test_the_port_binds_to_this_machine_only_unless_told():
 
 # ---------- secrets ----------
 
+
 def test_secrets_are_files_in_the_secrets_folder_and_each_service_gets_only_its_own():
     c = compose()
     assert set(c["secrets"]) == set(SECRETS)
@@ -140,9 +170,13 @@ def test_no_service_has_a_secret_in_its_environment_only_the_path_of_its_file():
     assert service_env("garage", {})["GARAGE_RPC_SECRET_FILE"] == "/run/secrets/garage_rpc_secret"
     srv = service_env("server", {})
     assert (srv["RPLAT_PG_URL"], srv["RPLAT_PG_PASSWORD_FILE"]) == (
-        "postgresql://rplat@postgres:5432/rplat", "/run/secrets/postgres_password")
+        "postgresql://rplat@postgres:5432/rplat",
+        "/run/secrets/postgres_password",
+    )
     assert (srv["RPLAT_S3_ACCESS_KEY_ID_FILE"], srv["RPLAT_S3_SECRET_ACCESS_KEY_FILE"]) == (
-        "/run/secrets/s3_access_key_id", "/run/secrets/s3_secret_access_key")
+        "/run/secrets/s3_access_key_id",
+        "/run/secrets/s3_secret_access_key",
+    )
 
 
 def test_secrets_and_env_files_are_git_ignored_untracked_and_out_of_the_build_context():
@@ -164,8 +198,13 @@ def _preflight(tmp_path: Path, values: dict[str, str | bytes] | None = None) -> 
         if isinstance(v, bytes):
             (folder / k).write_bytes(v)
             (folder / k).chmod(0o400)
-    return subprocess.run(["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
-                          env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30)
+    return subprocess.run(
+        ["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 def test_preflight_passes_fresh_secrets(tmp_path):
@@ -212,12 +251,28 @@ def _weak(case: str) -> tuple[dict[str, str | bytes], str]:
     return env, name
 
 
-WEAK = [*(f"missing:{n}" for n in SECRETS), "short password", "placeholder password", "password with url characters",
-        "password with a dollar", "low variety password", "uppercase rpc secret", "short rpc secret",
-        "repeated secret key", "key id without GK", "key id of zeros", "secret key equal to rpc secret",
-        "password with a line break", "rpc secret with a line break", "key id with two line breaks",
-        "secret key with a line break first", "password with a carriage return", "rpc secret with a NUL",
-        "empty password file", "line break only"]
+WEAK = [
+    *(f"missing:{n}" for n in SECRETS),
+    "short password",
+    "placeholder password",
+    "password with url characters",
+    "password with a dollar",
+    "low variety password",
+    "uppercase rpc secret",
+    "short rpc secret",
+    "repeated secret key",
+    "key id without GK",
+    "key id of zeros",
+    "secret key equal to rpc secret",
+    "password with a line break",
+    "rpc secret with a line break",
+    "key id with two line breaks",
+    "secret key with a line break first",
+    "password with a carriage return",
+    "rpc secret with a NUL",
+    "empty password file",
+    "line break only",
+]
 
 
 def _no_value_printed(r: subprocess.CompletedProcess, values) -> None:
@@ -248,8 +303,13 @@ def test_preflight_refuses_a_file_others_can_read(tmp_path):
     folder = tmp_path / "run-secrets"
     write_secrets(folder, fresh_secrets())
     (folder / "garage_rpc_secret").chmod(0o444)
-    r = subprocess.run(["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
-                       env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        ["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert r.returncode == 1 and "preflight: garage_rpc_secret: the file is open to others" in r.stderr
 
 
@@ -258,8 +318,13 @@ def test_preflight_refuses_a_file_it_cannot_read(tmp_path):
     folder = tmp_path / "run-secrets"
     write_secrets(folder, fresh_secrets())
     (folder / "s3_secret_access_key").chmod(0o000)
-    r = subprocess.run(["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
-                       env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        ["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert r.returncode == 1 and "preflight: s3_secret_access_key: cannot read the file" in r.stderr
 
 
@@ -269,8 +334,13 @@ def test_preflight_refuses_a_folder_where_a_file_should_be(tmp_path):
     del values["postgres_password"]
     write_secrets(folder, values)
     (folder / "postgres_password").mkdir()
-    r = subprocess.run(["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
-                       env={"PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        ["sh", "-c", script("preflight").replace("/run/secrets", str(folder))],
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert r.returncode == 1 and "preflight: postgres_password: no file" in r.stderr
 
 
@@ -278,12 +348,15 @@ def test_every_other_service_waits_for_preflight():
     s = compose()["services"]
     for name in ("postgres", "garage"):
         assert s[name]["depends_on"]["preflight"] == {"condition": "service_completed_successfully"}
-    assert s["server"]["depends_on"] == {"postgres": {"condition": "service_healthy"},
-                                         "garage": {"condition": "service_healthy"}}
+    assert s["server"]["depends_on"] == {
+        "postgres": {"condition": "service_healthy"},
+        "garage": {"condition": "service_healthy"},
+    }
     assert s["station"]["depends_on"] == {"server": {"condition": "service_healthy"}}
 
 
 # ---------- the server against the bundled services ----------
+
 
 def test_server_login_fails_closed():
     from rplat.api.app import build_login
@@ -336,7 +409,9 @@ def test_server_reads_the_s3_key_from_the_secret_files(server_env):
 
     creds = S3BlobStore().s3._request_signer._credentials  # connects to nothing
     assert (creds.access_key, creds.secret_key) == (
-        server_env["secrets"]["s3_access_key_id"], server_env["secrets"]["s3_secret_access_key"])
+        server_env["secrets"]["s3_access_key_id"],
+        server_env["secrets"]["s3_secret_access_key"],
+    )
 
 
 def test_server_reads_the_postgres_password_from_its_secret_file(server_env, monkeypatch):
@@ -349,8 +424,10 @@ def test_server_reads_the_postgres_password_from_its_secret_file(server_env, mon
     monkeypatch.setattr(postgres.PostgresStore, "engine", None, raising=False)
     store = postgres.PostgresStore()
     assert store.url == "postgresql://rplat@postgres:5432/rplat"
-    assert opened == {"url": "postgresql+psycopg://rplat@postgres:5432/rplat",
-                      "args": {"password": server_env["secrets"]["postgres_password"]}}
+    assert opened == {
+        "url": "postgresql+psycopg://rplat@postgres:5432/rplat",
+        "args": {"password": server_env["secrets"]["postgres_password"]},
+    }
 
 
 def compose_region() -> str:
@@ -381,6 +458,7 @@ def test_station_and_server_reach_the_same_stores():
 
 # ---------- Garage and Postgres ----------
 
+
 def test_garage_runs_one_node_with_no_admin_api_and_no_telemetry():
     g = tomllib.loads(script("garage"))
     assert g["replication_factor"] == 1
@@ -401,15 +479,24 @@ def test_garage_gets_its_key_from_the_files_exactly_and_only_in_its_own_process(
     values = fresh_secrets()
     folder = write_secrets(tmp_path / "run-secrets", values)
     stub, seen = tmp_path / "garage", tmp_path / "seen"
-    stub.write_text('#!/bin/sh\nprintf "%s\\n%s\\n%s\\n" "$GARAGE_DEFAULT_ACCESS_KEY" "$GARAGE_DEFAULT_SECRET_KEY" "$*" '
-                    '> "$SEEN"\n')
+    stub.write_text(
+        '#!/bin/sh\nprintf "%s\\n%s\\n%s\\n" "$GARAGE_DEFAULT_ACCESS_KEY" "$GARAGE_DEFAULT_SECRET_KEY" "$*" > "$SEEN"\n'
+    )
     stub.chmod(0o755)
     body = script("garage_start").replace("/run/secrets", str(folder)).replace("exec /garage", f"exec {stub}")
-    r = subprocess.run(["sh", "-c", body], env={"PATH": os.environ["PATH"], "SEEN": str(seen)},
-                       capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        ["sh", "-c", body],
+        env={"PATH": os.environ["PATH"], "SEEN": str(seen)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert r.returncode == 0, r.stderr
-    assert seen.read_text().splitlines() == [values["s3_access_key_id"], values["s3_secret_access_key"],
-                                             "server --single-node --default-bucket"]
+    assert seen.read_text().splitlines() == [
+        values["s3_access_key_id"],
+        values["s3_secret_access_key"],
+        "server --single-node --default-bucket",
+    ]
     for v in values.values():
         assert v not in r.stdout + r.stderr
 
@@ -422,13 +509,24 @@ def _migrate(tmp_path: Path, files: dict[str, str], fail_on: str = "") -> tuple[
     stub.mkdir()
     for name, sql in files.items():
         (mig / name).write_text(sql)
-    (stub / "psql").write_text('#!/bin/sh\necho "$*" >> "$PSQL_LOG"\n'
-                               'case "$*" in *"$PSQL_FAIL"*) [ -n "$PSQL_FAIL" ] && exit 3;; esac\nexit 0\n')
+    (stub / "psql").write_text(
+        '#!/bin/sh\necho "$*" >> "$PSQL_LOG"\n'
+        'case "$*" in *"$PSQL_FAIL"*) [ -n "$PSQL_FAIL" ] && exit 3;; esac\nexit 0\n'
+    )
     (stub / "psql").chmod(0o755)
-    r = subprocess.run(["sh", "-c", script("migrate").replace("/rplat-migrations", str(mig))],
-                       env={"PATH": f"{stub}:{os.environ['PATH']}", "POSTGRES_USER": "u", "POSTGRES_DB": "d",
-                            "PSQL_LOG": str(log), "PSQL_FAIL": fail_on},
-                       capture_output=True, text=True, timeout=30)
+    r = subprocess.run(
+        ["sh", "-c", script("migrate").replace("/rplat-migrations", str(mig))],
+        env={
+            "PATH": f"{stub}:{os.environ['PATH']}",
+            "POSTGRES_USER": "u",
+            "POSTGRES_DB": "d",
+            "PSQL_LOG": str(log),
+            "PSQL_FAIL": fail_on,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     return r, (log.read_text().splitlines() if log.exists() else [])
 
 
@@ -445,15 +543,20 @@ def test_each_migration_and_its_record_go_in_one_transaction_in_name_order(tmp_p
     assert r.returncode == 0, r.stderr
     applied = [c for c in calls if " -f " in c]
     assert [c.split(" -f ")[1].split()[0].rsplit("/", 1)[1] for c in applied] == [
-        "20261214000000_a.sql", "20261215000000_b.sql"]
+        "20261214000000_a.sql",
+        "20261215000000_b.sql",
+    ]
     for c, name in zip(applied, ("20261214000000_a.sql", "20261215000000_b.sql")):
         assert "--single-transaction" in c and "ON_ERROR_STOP=1" in c
         assert f"insert into rplat_onprem_migrations (name) values ('{name}') on conflict do nothing" in c
 
 
 def test_a_failed_migration_stops_the_rest_and_records_nothing_for_it(tmp_path):
-    r, calls = _migrate(tmp_path, {"20261214000000_a.sql": "", "20261215000000_b.sql": "", "20261216000000_c.sql": ""},
-                        fail_on="20261215000000_b.sql")
+    r, calls = _migrate(
+        tmp_path,
+        {"20261214000000_a.sql": "", "20261215000000_b.sql": "", "20261216000000_c.sql": ""},
+        fail_on="20261215000000_b.sql",
+    )
     assert r.returncode != 0
     assert not [c for c in calls if "20261216000000_c.sql" in c], "a later file ran after a failure"
 
@@ -473,6 +576,7 @@ def test_postgres_is_healthy_only_when_every_migration_is_recorded():
 
 # ---------- the README ----------
 
+
 def test_readme_explains_every_secret_and_how_to_make_it():
     text = (DEPLOY / "README.md").read_text(encoding="utf-8")
     for name in SECRETS:
@@ -488,6 +592,7 @@ def test_readme_says_migrations_must_stay_idempotent_and_up_may_need_a_retry():
 
 
 # ---------- docker compose itself ----------
+
 
 def _docker_compose() -> list[str]:
     docker = shutil.which("docker")
@@ -510,8 +615,13 @@ def _site(tmp_path: Path) -> tuple[Path, dict[str, str]]:
 
 def test_docker_compose_validates_the_file(tmp_path):
     env_file, _ = _site(tmp_path)
-    r = subprocess.run([*_docker_compose(), "--env-file", str(env_file), "--profile", "demo", "config", "-q"],
-                       env=_clean_env(), capture_output=True, text=True, timeout=60)
+    r = subprocess.run(
+        [*_docker_compose(), "--env-file", str(env_file), "--profile", "demo", "config", "-q"],
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert r.returncode == 0, r.stderr
 
 

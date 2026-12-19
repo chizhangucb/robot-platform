@@ -45,6 +45,7 @@ def test_import_allowlist_is_empty():
 def _marked() -> frozenset[str]:
     from rplat import slots
     from rplat.slots.base import motor_write_methods
+
     return frozenset(n for iface in slots.INTERFACES.values() for n in motor_write_methods(iface))
 
 
@@ -56,6 +57,7 @@ def test_marked_names_mean_one_thing():
     """The rule matches by name, so no slot interface may use a marked name for anything else."""
     from rplat import slots
     from rplat.slots.base import MOTOR_WRITE
+
     for iface in slots.INTERFACES.values():
         for k in iface.__mro__:
             for n in _marked() & set(vars(k)):
@@ -248,57 +250,67 @@ def test_motor_write_inside_system_0_or_exempt_passes(repo):
     assert r.motor_write_findings(repo, NAMES, {"tests/test_x.py": "why"}) == []
 
 
-@pytest.mark.parametrize("code", [
-    "robot.act(t)",
-    "getattr(robot, 'act')(t)",
-    "getattr(robot, 'act', None)(t)",
-    "builtins.getattr(robot, 'act')(t)",
-    "f = robot.act\nf(t)",
-    "functools.partial(robot.act, t)()",
-    "d = {'go': robot.act}",
-    "super().act(t)",
-    "Robot.act(robot, t)",
-    "list(map(robot.act, chunk))",
-    "async def f():\n    await asyncio.to_thread(robot.act, t)",
-    "ex.submit(robot.act, t)",
-    "loop.run_in_executor(None, robot.act, t)",
-    "threading.Thread(target=plc.write_output, args=('belt', True)).start()",
-    "Loop(on_action=robot.act)",
-    "operator.methodcaller('sync_to', q)(leader)",
-    "operator.attrgetter('torque_leader')(leader)(True)",
-    "type(robot).__dict__['act'](robot, t)",
-    "inspect.getattr_static(robot, 'act')(robot, t)",
-    "robot.act = other",
-])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "robot.act(t)",
+        "getattr(robot, 'act')(t)",
+        "getattr(robot, 'act', None)(t)",
+        "builtins.getattr(robot, 'act')(t)",
+        "f = robot.act\nf(t)",
+        "functools.partial(robot.act, t)()",
+        "d = {'go': robot.act}",
+        "super().act(t)",
+        "Robot.act(robot, t)",
+        "list(map(robot.act, chunk))",
+        "async def f():\n    await asyncio.to_thread(robot.act, t)",
+        "ex.submit(robot.act, t)",
+        "loop.run_in_executor(None, robot.act, t)",
+        "threading.Thread(target=plc.write_output, args=('belt', True)).start()",
+        "Loop(on_action=robot.act)",
+        "operator.methodcaller('sync_to', q)(leader)",
+        "operator.attrgetter('torque_leader')(leader)(True)",
+        "type(robot).__dict__['act'](robot, t)",
+        "inspect.getattr_static(robot, 'act')(robot, t)",
+        "robot.act = other",
+    ],
+)
 def test_motor_write_rule_catches_every_reference(code):
     assert r.motor_write_calls(code, NAMES | {"write_output"}), code
 
 
-@pytest.mark.parametrize("code", [
-    "class R:\n    def act(self, t):\n        pass",
-    "policy.infer(obs)\nx = 'act'\nprint('sync_to')",
-    "f.write(data)\nmetrics.write('x', 1.0, {})",
-])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class R:\n    def act(self, t):\n        pass",
+        "policy.infer(obs)\nx = 'act'\nprint('sync_to')",
+        "f.write(data)\nmetrics.write('x', 1.0, {})",
+    ],
+)
 def test_motor_write_rule_leaves_other_code_alone(code):
     assert r.motor_write_calls(code, NAMES | {"write_output"}) == []
 
 
-@pytest.mark.parametrize("code", [
-    "from rplat.safety.conformance import fake_act",
-    "from rplat.safety import conformance",
-    "import rplat.safety.conformance as c",
-    "importlib.import_module('rplat.safety.conformance')",
-    "import rplat.safety\nrplat.safety.conformance.fake_act(r, t)",
-    "from rplat import safety\nsafety.conformance.fake_act(r, t)",
-    "from ..safety import conformance",
-    "from ..safety.conformance import fake_act",
-    "from .. import safety\nsafety.conformance.fake_act(r, t)",
-])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from rplat.safety.conformance import fake_act",
+        "from rplat.safety import conformance",
+        "import rplat.safety.conformance as c",
+        "importlib.import_module('rplat.safety.conformance')",
+        "import rplat.safety\nrplat.safety.conformance.fake_act(r, t)",
+        "from rplat import safety\nsafety.conformance.fake_act(r, t)",
+        "from ..safety import conformance",
+        "from ..safety.conformance import fake_act",
+        "from .. import safety\nsafety.conformance.fake_act(r, t)",
+    ],
+)
 def test_fake_writes_outside_conformance_fail(repo, code):
     src(repo, "station/loop.py", code + "\n")
     add(repo, "tests/conformance/test_x.py", code + "\n")
     assert r.fake_writes_findings(repo) == [
-        "rule motor-write: src/rplat/station/loop.py imports rplat.safety.conformance; only tests/conformance may"]
+        "rule motor-write: src/rplat/station/loop.py imports rplat.safety.conformance; only tests/conformance may"
+    ]
 
 
 def test_fake_writes_rule_leaves_other_safety_imports_alone(repo):
@@ -321,8 +333,12 @@ def test_a_bus_write_outside_the_adapters_and_system_0_fails_and_names_it(repo):
     src(repo, "station/sneak.py", SNEAK)
     found = r.bus_write_findings(repo, {})
     assert [f.split(" uses ")[1].split(";")[0] for f in found] == [
-        "bus write write_goal", "bus write write_torque", "bus write transact", "bus write sync_write",
-        "bus write _write_goal"]
+        "bus write write_goal",
+        "bus write write_torque",
+        "bus write transact",
+        "bus write sync_write",
+        "bus write _write_goal",
+    ]
     assert all(f.startswith("rule motor-write: src/rplat/station/sneak.py:") for f in found)
 
 
@@ -342,7 +358,8 @@ def test_every_bus_write_exemption_is_used():
     for prefix, why in r.BUS_WRITE_EXEMPT.items():
         paths = [p for p in r.tracked_files(ROOT) if r.rel(ROOT, p).startswith(prefix) and p.suffix == ".py"]
         assert why and any(r.motor_write_calls(p.read_text(), r.BUS_WRITE_NAMES) for p in paths), (
-            f"{prefix} no longer needs its exemption")
+            f"{prefix} no longer needs its exemption"
+        )
 
 
 def test_motor_write_through_a_helper_module_is_caught(repo):
@@ -352,8 +369,11 @@ def test_motor_write_through_a_helper_module_is_caught(repo):
     src(repo, "station/derived.py", "class D(Base):\n    def act(self, a):\n        super().act(a)\n")
     found = r.motor_write_findings(repo, NAMES, {})
     assert [f.split(":")[1].strip() for f in found] == [
-        "src/rplat/station/alias.py", "src/rplat/station/derived.py", "src/rplat/station/entry.py",
-        "src/rplat/station/helper.py"]
+        "src/rplat/station/alias.py",
+        "src/rplat/station/derived.py",
+        "src/rplat/station/entry.py",
+        "src/rplat/station/helper.py",
+    ]
 
 
 # ---- tests-only safety resets (CHI-1178) ----
@@ -370,8 +390,11 @@ def test_every_safety_reset_home_is_used():
 
 def test_a_production_round_calling_reset_stations_fails_and_names_it(repo):
     """Main before CHI-1178: a round and a regression check reset every station in the process."""
-    src(repo, "improve/round.py", "def collect_step(p):\n    from rplat.safety import reset_stations\n\n"
-                                  "    reset_stations()\n")
+    src(
+        repo,
+        "improve/round.py",
+        "def collect_step(p):\n    from rplat.safety import reset_stations\n\n    reset_stations()\n",
+    )
     src(repo, "eval/regression.py", "import rplat.safety\n\ndef run():\n    rplat.safety.reset_stations()\n")
     add(repo, "tests/improve/conftest.py", "from rplat.safety import reset_stations\nreset_stations()\n")
     found = r.safety_reset_findings(repo, {})
@@ -383,35 +406,41 @@ def test_a_production_round_calling_reset_stations_fails_and_names_it(repo):
     assert all("reset_stations, a safety reset for tests only" in f for f in found)
 
 
-@pytest.mark.parametrize("code", [
-    "from rplat.safety import reset_stations",
-    "from rplat.safety.stations import reset_stations as tidy",
-    "from rplat import safety\nsafety.reset_stations()",
-    "import rplat.safety.stations as st\nst.reset_stations()",
-    "f = rplat.safety.reset_stations\nf()",
-    "getattr(safety, 'reset_stations')()",
-    "operator.methodcaller('reset_stations')(safety)",
-    "vars(safety)['reset_stations']()",
-    "atexit.register(safety.reset_stations)",
-    "from rplat.safety.stations import _PARTS",
-    "stations._PARTS.clear()",
-    "from rplat.safety import SPENT\nSPENT.clear()",
-    "rplat.safety.tokens.SPENT.clear()",
-    "self.ledger.clear()",
-    "getattr(SPENT, 'clear')()",
-    "TokenLedger.clear(SPENT)",
-])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from rplat.safety import reset_stations",
+        "from rplat.safety.stations import reset_stations as tidy",
+        "from rplat import safety\nsafety.reset_stations()",
+        "import rplat.safety.stations as st\nst.reset_stations()",
+        "f = rplat.safety.reset_stations\nf()",
+        "getattr(safety, 'reset_stations')()",
+        "operator.methodcaller('reset_stations')(safety)",
+        "vars(safety)['reset_stations']()",
+        "atexit.register(safety.reset_stations)",
+        "from rplat.safety.stations import _PARTS",
+        "stations._PARTS.clear()",
+        "from rplat.safety import SPENT\nSPENT.clear()",
+        "rplat.safety.tokens.SPENT.clear()",
+        "self.ledger.clear()",
+        "getattr(SPENT, 'clear')()",
+        "TokenLedger.clear(SPENT)",
+    ],
+)
 def test_the_safety_reset_rule_catches_every_reference(code):
     assert r.safety_reset_uses(code + "\n"), code
 
 
-@pytest.mark.parametrize("code", [
-    "from rplat.safety import SPENT, forget_station, station_latch\nstation_latch(s).is_set\nforget_station(s)",
-    "seen.clear()\nself._cache.clear()\nevents.clear()",
-    "SPENT.consume(t, e, n)\nSPENT.own_store(s, d)",
-    "x = 'reset_stations is for tests'",
-    "def reset_stations_of_mine():\n    pass",
-])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "from rplat.safety import SPENT, forget_station, station_latch\nstation_latch(s).is_set\nforget_station(s)",
+        "seen.clear()\nself._cache.clear()\nevents.clear()",
+        "SPENT.consume(t, e, n)\nSPENT.own_store(s, d)",
+        "x = 'reset_stations is for tests'",
+        "def reset_stations_of_mine():\n    pass",
+    ],
+)
 def test_the_safety_reset_rule_leaves_other_code_alone(code):
     assert r.safety_reset_uses(code + "\n") == [], code
 

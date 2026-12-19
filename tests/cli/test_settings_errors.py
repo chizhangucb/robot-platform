@@ -1,4 +1,5 @@
 """A broken settings file is one plain line and exit 2, never a traceback; messages name keys as the file wrote them."""
+
 import pytest
 import yaml
 
@@ -16,10 +17,13 @@ def _run(monkeypatch, tmp_path, capsys, yaml_text, *argv):
     return ex.value.code, capsys.readouterr()
 
 
-@pytest.mark.parametrize("text,needle", [
-    ("bogus: 1\n", "bogus"),
-    ("meta: {adapter: sqlite}\nmeta: {adapter: sqlite}\n", "duplicate key 'meta'"),
-])
+@pytest.mark.parametrize(
+    "text,needle",
+    [
+        ("bogus: 1\n", "bogus"),
+        ("meta: {adapter: sqlite}\nmeta: {adapter: sqlite}\n", "duplicate key 'meta'"),
+    ],
+)
 def test_broken_settings_file_is_one_line_exit_2(monkeypatch, tmp_path, capsys, text, needle):
     code, out = _run(monkeypatch, tmp_path, capsys, text, "ledger")
     assert code == 2
@@ -48,6 +52,7 @@ def test_nan_key_repeated_through_alias_is_refused():
 def test_revise_error_names_path_once(tmp_path, capsys, monkeypatch):
     from typer.testing import CliRunner
     from rplat.cli import build_app
+
     r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(tmp_path / "missing.yaml")])
     assert r.exit_code == 2
     assert r.output.count(str(tmp_path / "missing.yaml")) == 1
@@ -56,6 +61,7 @@ def test_revise_error_names_path_once(tmp_path, capsys, monkeypatch):
 def test_revise_recipe_with_true_and_unknown_keys_exits_2_without_traceback(tmp_path):
     from typer.testing import CliRunner
     from rplat.cli import build_app
+
     f = tmp_path / "r.yaml"
     f.write_text("name: n\ntask: t\nsessions: []\non: 1\nbogus: 2\n")
     r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(f)])
@@ -65,6 +71,7 @@ def test_revise_recipe_with_true_and_unknown_keys_exits_2_without_traceback(tmp_
 def test_revise_path_not_dropped_when_it_is_a_substring_of_the_message(tmp_path):
     from typer.testing import CliRunner
     from rplat.cli import build_app
+
     f = tmp_path / "r.yaml"
     f.write_text("name: n\ntask: t\nsessions: []\nr.yaml: 1\n")
     r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(f)])
@@ -81,20 +88,29 @@ def test_bad_quota_names_keys_as_yaml(monkeypatch, tmp_path, capsys):
 S = "REVIEW_SECRET_SENTINEL"
 
 
-@pytest.mark.parametrize("text", [
-    f"meta: {{config: {{password: {S}}}}}\n",  # nested secret under a slot with no adapter
-    f"meta: {{adapter: sqlite, config: [{S}]}}\n",  # slot config as a list
-    f"meta: [{S}]\n",  # list item
-    f"meta: [{S}\n",  # YAML syntax error inside a value
-    f"meta: {{adapter: sqlite, config: {{password: {S}}}}}\nmeta: {{adapter: sqlite}}\n",  # duplicate key
-    f"bogus: {S}\n",  # unknown key
-    f"quota: {{cap_bytes: 1, bogus: {S}}}\n",  # unknown key under quota
-    f"quota: {S}\n", f"quota: {{cap_bytes: {S}}}\n", f"quota: {{warn_fraction: {S}}}\n",
-    f"home: [{S}]\n", f"allow_fakes: {S}\n", f"meta: {{adapter: [{S}]}}\n",
-    f"home: !!int {S}\n", f"home: !!bool {S}\n", f"home: !!timestamp {S}\n",  # a tag PyYAML cannot build
-    f"home: \"{S}\\q\"\n",  # bad escape in a quoted value
-    f"allow_fakes: {S}\nhome: *nope\n",  # undefined alias (an alias name is a name, like a key) after a value
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"meta: {{config: {{password: {S}}}}}\n",  # nested secret under a slot with no adapter
+        f"meta: {{adapter: sqlite, config: [{S}]}}\n",  # slot config as a list
+        f"meta: [{S}]\n",  # list item
+        f"meta: [{S}\n",  # YAML syntax error inside a value
+        f"meta: {{adapter: sqlite, config: {{password: {S}}}}}\nmeta: {{adapter: sqlite}}\n",  # duplicate key
+        f"bogus: {S}\n",  # unknown key
+        f"quota: {{cap_bytes: 1, bogus: {S}}}\n",  # unknown key under quota
+        f"quota: {S}\n",
+        f"quota: {{cap_bytes: {S}}}\n",
+        f"quota: {{warn_fraction: {S}}}\n",
+        f"home: [{S}]\n",
+        f"allow_fakes: {S}\n",
+        f"meta: {{adapter: [{S}]}}\n",
+        f"home: !!int {S}\n",
+        f"home: !!bool {S}\n",
+        f"home: !!timestamp {S}\n",  # a tag PyYAML cannot build
+        f'home: "{S}\\q"\n',  # bad escape in a quoted value
+        f"allow_fakes: {S}\nhome: *nope\n",  # undefined alias (an alias name is a name, like a key) after a value
+    ],
+)
 def test_a_refusal_never_echoes_a_value_from_the_settings_file(monkeypatch, tmp_path, capsys, text):
     code, out = _run(monkeypatch, tmp_path, capsys, text, "ledger")
     assert code == 2 and "Traceback" not in out.err
@@ -121,9 +137,13 @@ def test_a_home_from_the_file_that_cannot_be_created_names_the_file_not_the_path
 def test_a_revision_recipe_refusal_never_echoes_a_value(tmp_path):
     from typer.testing import CliRunner
     from rplat.cli import build_app
+
     f = tmp_path / "r.yaml"
-    for text in (f"name: n\ntask: t\nsessions: [a]\nsteps: [{{step: {S}, params: {{sessions: 1}}}}]\n",
-                 f"name: [{S}\n", f"name: !!int {S}\n"):
+    for text in (
+        f"name: n\ntask: t\nsessions: [a]\nsteps: [{{step: {S}, params: {{sessions: 1}}}}]\n",
+        f"name: [{S}\n",
+        f"name: !!int {S}\n",
+    ):
         f.write_text(text)
         r = CliRunner().invoke(build_app(), ["data", "revise", "--recipe", str(f)])
         assert r.exit_code == 2 and S not in r.output, r.output

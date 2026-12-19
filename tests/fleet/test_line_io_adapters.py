@@ -3,6 +3,7 @@
 Conformance (tests/conformance/test_line_io.py) runs the slot contract on modbus_testserver and opcua_testserver.
 These are the adapter's own rules beside it.
 """
+
 import socket
 import struct
 
@@ -17,8 +18,10 @@ from rplat.slots import FakeDeviceRefused
 
 pytestmark = [pytest.mark.enable_socket, pytest.mark.allow_hosts(["127.0.0.1"])]
 
-SIG = {"cycle_start": {"direction": "in", "type": "bool", "address": 0},
-       "done": {"direction": "out", "type": "bool", "address": 0}}
+SIG = {
+    "cycle_start": {"direction": "in", "type": "bool", "address": 0},
+    "done": {"direction": "out", "type": "bool", "address": 0},
+}
 
 
 @pytest.fixture
@@ -40,22 +43,30 @@ def testline():
 # ---------------------------------------------------------------- settings
 
 
-@pytest.mark.parametrize("signals,why", [
-    (None, "non-empty mapping"),
-    ({}, "non-empty mapping"),
-    ({"Done": {"direction": "out", "type": "bool", "address": 0}}, "lower case"),
-    ({"done": {"direction": "out", "type": "bool"}}, r"missing \['address'\]"),
-    ({"done": {"direction": "out", "type": "bool", "address": 0, "unit": 1}}, r"unknown \['unit'\]"),
-    ({"done": {"direction": "both", "type": "bool", "address": 0}}, "direction"),
-    ({"done": {"direction": "out", "type": "str", "address": 0}}, "type"),
-    ({"done": {"direction": "out", "type": "bool", "address": -1}}, "address"),
-    ({"done": {"direction": "out", "type": "bool", "address": 65536}}, "address"),
-    ({"done": {"direction": "out", "type": "bool", "address": True}}, "address"),
-    ({"done": {"direction": "out", "type": "bool", "address": "0"}}, "address"),
-    ({"speed": {"direction": "out", "type": "float", "address": 0}}, "float"),
-    ({"a": {"direction": "out", "type": "bool", "address": 3}, "b": {"direction": "out", "type": "bool",
-                                                                    "address": 3}}, "share co address 3"),
-])
+@pytest.mark.parametrize(
+    "signals,why",
+    [
+        (None, "non-empty mapping"),
+        ({}, "non-empty mapping"),
+        ({"Done": {"direction": "out", "type": "bool", "address": 0}}, "lower case"),
+        ({"done": {"direction": "out", "type": "bool"}}, r"missing \['address'\]"),
+        ({"done": {"direction": "out", "type": "bool", "address": 0, "unit": 1}}, r"unknown \['unit'\]"),
+        ({"done": {"direction": "both", "type": "bool", "address": 0}}, "direction"),
+        ({"done": {"direction": "out", "type": "str", "address": 0}}, "type"),
+        ({"done": {"direction": "out", "type": "bool", "address": -1}}, "address"),
+        ({"done": {"direction": "out", "type": "bool", "address": 65536}}, "address"),
+        ({"done": {"direction": "out", "type": "bool", "address": True}}, "address"),
+        ({"done": {"direction": "out", "type": "bool", "address": "0"}}, "address"),
+        ({"speed": {"direction": "out", "type": "float", "address": 0}}, "float"),
+        (
+            {
+                "a": {"direction": "out", "type": "bool", "address": 3},
+                "b": {"direction": "out", "type": "bool", "address": 3},
+            },
+            "share co address 3",
+        ),
+    ],
+)
 def test_modbus_settings_are_refused_by_name(signals, why):
     with pytest.raises(ValueError, match=why):
         ModbusLine("plc.local", signals=signals)
@@ -65,8 +76,19 @@ def test_an_input_and_an_output_may_share_a_number_in_different_tables():
     ModbusLine("plc.local", signals=SIG)  # discrete input 0 and coil 0 are different places
 
 
-@pytest.mark.parametrize("kw", [{"host": ""}, {"host": None}, {"port": 0}, {"port": 70000}, {"port": "502"},
-                                {"device_id": 300}, {"timeout_s": 0}, {"timeout_s": True}])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"host": ""},
+        {"host": None},
+        {"port": 0},
+        {"port": 70000},
+        {"port": "502"},
+        {"device_id": 300},
+        {"timeout_s": 0},
+        {"timeout_s": True},
+    ],
+)
 def test_modbus_connection_settings_are_refused(kw):
     args = {"host": "plc.local", **kw}
     host = args.pop("host")
@@ -118,7 +140,7 @@ def s0_with(line):
     """System 0 on a fake arm with this line attached, started: the one way to write a line output."""
     robot = slots.create("robot", "fake")
     robot.connect()
-    lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=.05)
+    lim = SafetyLimits.from_equipment(robot.equipment(), watchdog_s=2, max_step=0.05)
     s0 = System0(robot, lim, line=line, clock_ns=lambda: 1_000_000_000)
     s0.start()
     return s0
@@ -171,8 +193,10 @@ def test_another_unit_id_is_refused_not_read_as_zero(server):
 
 
 def test_an_address_the_plc_does_not_have_is_refused_not_read_as_zero(server):
-    sig = {"cycle_start": {"direction": "in", "type": "bool", "address": 9},
-           "done": {"direction": "out", "type": "bool", "address": 0}}
+    sig = {
+        "cycle_start": {"direction": "in", "type": "bool", "address": 9},
+        "done": {"direction": "out", "type": "bool", "address": 0},
+    }
     line = ModbusLine("127.0.0.1", port=server.port, signals=sig)
     line.connect()
     try:
@@ -195,6 +219,7 @@ def test_no_plc_at_the_address_is_a_named_connection_error():
 def test_the_test_server_answers_the_wire_protocol(server):
     """Function codes it does not have and malformed requests get a Modbus exception, never a value."""
     with socket.create_connection(("127.0.0.1", server.port), timeout=2) as s:
+
         def ask(pdu, unit=1):
             s.sendall(struct.pack(">HHHB", 7, 0, len(pdu) + 1, unit) + pdu)
             head = s.recv(7)
@@ -277,18 +302,31 @@ def _opcua():
     return opcua
 
 
-@pytest.mark.parametrize("kw,why", [
-    ({"endpoint": "http://plc:4840"}, "opc.tcp"),
-    ({"signals": {"done": {"direction": "out", "type": "bool", "node": "Done"}}}, "node id"),
-    ({"signals": {"done": {"direction": "out", "type": "bool", "node": "ns=2;s=a"},
-                  "fault": {"direction": "out", "type": "bool", "node": "ns=2;s=a"}}}, "share node"),
-    ({"timeout_s": 0}, "timeout_s"),
-])
+@pytest.mark.parametrize(
+    "kw,why",
+    [
+        ({"endpoint": "http://plc:4840"}, "opc.tcp"),
+        ({"signals": {"done": {"direction": "out", "type": "bool", "node": "Done"}}}, "node id"),
+        (
+            {
+                "signals": {
+                    "done": {"direction": "out", "type": "bool", "node": "ns=2;s=a"},
+                    "fault": {"direction": "out", "type": "bool", "node": "ns=2;s=a"},
+                }
+            },
+            "share node",
+        ),
+        ({"timeout_s": 0}, "timeout_s"),
+    ],
+)
 def test_opcua_settings_are_refused_by_name(kw, why):
     from rplat.adapters.line_io.opcua import OpcUaLine
 
-    args = {"endpoint": "opc.tcp://plc:4840/", "signals": {"done": {"direction": "out", "type": "bool",
-                                                                   "node": "ns=2;s=Done"}}, **kw}
+    args = {
+        "endpoint": "opc.tcp://plc:4840/",
+        "signals": {"done": {"direction": "out", "type": "bool", "node": "ns=2;s=Done"}},
+        **kw,
+    }
     with pytest.raises(ValueError, match=why):
         OpcUaLine(args.pop("endpoint"), **args)
 

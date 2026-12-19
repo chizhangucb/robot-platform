@@ -1,4 +1,5 @@
 """The Parquet index: built from raw alone, rebuilt to the same rows, labels kept apart (ADR 0007)."""
+
 import json
 import os
 import shutil
@@ -17,8 +18,15 @@ def two_episode_session(path, **kw):
     w, clock = new_writer(path, **kw)
     w.event("clock_sync", {"offset_ns": 1000}, t_ns=clock.t)
     ck, task = new_id("ck"), new_id("task")
-    ep1, nxt = record_episode(w, clock, steps=10, checkpoint_id=ck, task_id=task, task_version=2,
-                              initial_condition={"seed": 7, "arm_start": {"follower": [0.1, 0.2, 0.3]}})
+    ep1, nxt = record_episode(
+        w,
+        clock,
+        steps=10,
+        checkpoint_id=ck,
+        task_id=task,
+        task_version=2,
+        initial_condition={"seed": 7, "arm_start": {"follower": [0.1, 0.2, 0.3]}},
+    )
     ep2, nxt = record_episode(w, clock, steps=6, step0=nxt, checkpoint_id=ck, task_id=task, task_version=2)
     w.close()
     return w, ep1, ep2, ck, task
@@ -35,13 +43,19 @@ def test_ingest_makes_the_five_tables_and_rebuilds_the_records(tmp_path):
     for t in RAW_TABLES:
         assert idx.table_path(t).exists()
     ses = idx.session(w.meta.session_id)
-    assert (ses.id, ses.workspace_id, ses.station_id, ses.mode) == (w.meta.session_id, w.meta.workspace_id,
-                                                                     w.meta.station_id, "sim")
+    assert (ses.id, ses.workspace_id, ses.station_id, ses.mode) == (
+        w.meta.session_id,
+        w.meta.workspace_id,
+        w.meta.station_id,
+        "sim",
+    )
     assert ses.sealed is True and ses.raw_sha256 == sha256_file(tmp_path / "s.mcap")
     assert ses.format_version == "1" and ses.started_at_ns == T0 and ses.ended_at_ns >= ses.started_at_ns
     eps = idx.episodes(ses.id)
-    assert [(e.id, e.index, e.num_frames, e.arms) for e in eps] == [(ep1, 0, 10, ("follower",)),
-                                                                     (ep2, 1, 6, ("follower",))]
+    assert [(e.id, e.index, e.num_frames, e.arms) for e in eps] == [
+        (ep1, 0, 10, ("follower",)),
+        (ep2, 1, 6, ("follower",)),
+    ]
     assert eps[0].checkpoint_id == ck and eps[0].task_id == task and eps[0].task_version == 2
     assert eps[0].initial_condition.seed == 7 and eps[0].end_reason == "finished" and eps[0].validity_flags == ()
     assert eps[0].start_time_ns < eps[0].end_time_ns < eps[1].start_time_ns
@@ -111,8 +125,12 @@ def test_what_people_decide_lives_in_labels_and_survives_a_rebuild(tmp_path):
     idx.rebuild(raw)
     e1, e2 = idx.episodes(w.meta.session_id)
     assert (e1.outcome, e1.allowed_exports) == ("success", ("lerobot_v3",)) and e1.judge_id is not None
-    assert (e2.outcome, e2.failure_label, e2.labels, e2.validity_flags) == ("success", "dropped the ball",
-                                                                           ("needs_regrasp",), ("needs_review",))
+    assert (e2.outcome, e2.failure_label, e2.labels, e2.validity_flags) == (
+        "success",
+        "dropped the ball",
+        ("needs_regrasp",),
+        ("needs_review",),
+    )
     assert idx.table("label").num_rows == 8
     assert sha256_file(raw / "s.mcap") == digest  # raw never changed
     with pytest.raises(ValueError, match="outcome"):

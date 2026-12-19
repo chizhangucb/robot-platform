@@ -7,6 +7,7 @@
    a regressed current default names the regression (not "already the default").
 4. A second yes on a spend request a job already used is refused by name, never recorded as approved.
 """
+
 from __future__ import annotations
 
 import pytest
@@ -15,8 +16,15 @@ from a11_kit import estimate, people, policy
 from test_review_a11_r1 import _check_c, _Platform, _seed_regression, _verdict, _Wiring
 
 from rplat.improve.ledger import APPROVAL_EVENT, ApprovalRefused, Ledger, SignedInApprover, approve, request_approval
-from rplat.improve.promote import (RESTORE_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused, history,
-                                   promote, station_default)
+from rplat.improve.promote import (
+    RESTORE_EVENT,
+    RESTORE_REFUSED_EVENT,
+    CheckRefused,
+    PromotionRefused,
+    history,
+    promote,
+    station_default,
+)
 from rplat.platform import Platform
 from rplat.schema import Event, Station, new_id
 
@@ -74,8 +82,9 @@ def test_a_superseding_row_that_cannot_run_is_still_the_critical_alarm(abc, monk
     """Moved on, but to a row whose checkpoint is regressed too: the station has no runnable default, so a person
     must act. That stays ``restore_refused`` (critical)."""
     meta, ws, sta, (ra, rb, rc), task = abc
-    _superseded_during_restore(meta, ws, monkeypatch, ra.checkpoint_id,
-                               then=lambda row: _seed_regression(meta, ws, sta, row))
+    _superseded_during_restore(
+        meta, ws, monkeypatch, ra.checkpoint_id, then=lambda row: _seed_regression(meta, ws, sta, row)
+    )
     res = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
     assert res.restore_event.type == RESTORE_REFUSED_EVENT and res.restore_event.severity == "critical"
     assert "moved on" in res.restore_event.data["reasons"][0]

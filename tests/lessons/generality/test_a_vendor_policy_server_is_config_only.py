@@ -7,6 +7,7 @@ reply, no reply) stops the run before any chunk of its answer reaches the arm.
 The fake servers (``tests/adapters/fake_servers``) speak the vendor wire formats over a unix socket (openpi) or an
 ipc socket (GR00T); the suite blocks TCP.
 """
+
 import ast
 import contextlib
 import re
@@ -32,8 +33,10 @@ from rplat.station.loop import run_sim_session, scripted_policy
 SRC = Path(rplat.__file__).resolve().parent
 VENDOR_MODULES = {"rplat.adapters.policy.openpi", "rplat.adapters.policy.gr00t", "rplat.adapters.policy._vendor"}
 STATE = "follower/joint_states"
-CONFIG = {"openpi": {"keys": {STATE: "observation/state"}},
-          "gr00t": {"keys": {STATE: "state.single_arm"}, "action_keys": [["single_arm", 5], ["gripper", 1]]}}
+CONFIG = {
+    "openpi": {"keys": {STATE: "observation/state"}},
+    "gr00t": {"keys": {STATE: "state.single_arm"}, "action_keys": [["single_arm", 5], ["gripper", 1]]},
+}
 VERSION = {"openpi": OPENPI_VERSION, "gr00t": GR00T_VERSION}
 
 
@@ -42,16 +45,28 @@ def serving(wire):
     """The station's scripted sim6 baseline behind the fake ``wire`` server, and the station's policy config."""
     policy = scripted_policy("follower", 30.0)
     cfg = CONFIG[wire]
-    server = (FakeOpenpiServer(policy, cfg["keys"]) if wire == "openpi"
-              else FakeGr00tServer(policy, cfg["keys"], cfg["action_keys"]))
+    server = (
+        FakeOpenpiServer(policy, cfg["keys"])
+        if wire == "openpi"
+        else FakeGr00tServer(policy, cfg["keys"], cfg["action_keys"])
+    )
     with server:
         yield server, {"adapter": wire, "url": server.url, "timeout_s": 1.0, **cfg}
 
 
 def _run(tmp_path, wiring, episodes=2, episode_s=0.4):
     p = Platform.ephemeral(tmp_path / "home")
-    r = run_sim_session(p, wiring, workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, episodes=episodes,
-                        episode_s=episode_s, sim_time=True, threaded=False, policy_name="scripted")
+    r = run_sim_session(
+        p,
+        wiring,
+        workspace_id=snap.LOCAL_WORKSPACE_ID,
+        allow_fakes=True,
+        episodes=episodes,
+        episode_s=episode_s,
+        sim_time=True,
+        threaded=False,
+        policy_name="scripted",
+    )
     return p, r
 
 
@@ -93,13 +108,17 @@ def test_an_episode_on_sim6_against_each_vendor_server_completes(tmp_path, wire)
 
 
 @pytest.mark.parametrize("wire", ["openpi", "gr00t"])
-@pytest.mark.parametrize("fault, error", [("huge", "ReplyTooLarge"), ("wrong_shape", "shape"),
-                                          ("replay", "WrongReply"), ("stall", "RemoteTimeout")])
-def test_a_hostile_server_stops_the_run_before_any_of_its_answer_reaches_the_arm(tmp_path, monkeypatch, wire, fault,
-                                                                                  error):
+@pytest.mark.parametrize(
+    "fault, error",
+    [("huge", "ReplyTooLarge"), ("wrong_shape", "shape"), ("replay", "WrongReply"), ("stall", "RemoteTimeout")],
+)
+def test_a_hostile_server_stops_the_run_before_any_of_its_answer_reaches_the_arm(
+    tmp_path, monkeypatch, wire, fault, error
+):
     at = PROBE_CALLS + PROBE_WARMUP + 4  # an episode call, after the host probe
     accepted_after, real_infer = [], VendorPolicy.infer
     with serving(wire) as (server, cfg):
+
         def infer(self, inp):
             chunk = real_infer(self, inp)
             if server.calls >= at:
@@ -116,19 +135,34 @@ def test_a_hostile_server_stops_the_run_before_any_of_its_answer_reaches_the_arm
     assert applied and all(abs(float(x)) < 3.2 for row in applied for x in row)
 
 
-@pytest.mark.parametrize("cfg, match", [
-    ({"adapter": "openpi", "keys": {STATE: "observation/state"}}, "url is required"),
-    ({"adapter": "openpi", "url": "unix:///tmp/x.sock"}, "keys must map"),
-    ({"adapter": "openpi", "url": "http://127.0.0.1:1", "keys": {STATE: "s"}}, "scheme must be ws or unix"),
-    ({"adapter": "openpi", "url": "unix:///tmp/x.sock", "keys": {STATE: "s"}, "serve": "fake"}, "unknown keys"),
-    ({"adapter": "gr00t", "url": "ipc:///tmp/x.sock", "keys": {STATE: "state.a"}}, "action_keys is required"),
-    ({"adapter": "gr00t", "url": "ipc:///tmp/x.sock", "keys": {STATE: "state.a"}, "action_keys": [["a", 0]]},
-     "width >= 1"),
-    ({"adapter": "gr00t", "url": "tcp://*:5555", "keys": {STATE: "state.a"}, "action_keys": [["a", 6]]},
-     "tcp://host:port"),
-    ({"adapter": "gr00t", "url": "ipc:///tmp/x.sock", "keys": {STATE: "state.a"}, "action_keys": [["a", 6]],
-      "timeout_s": float("nan")}, "timeout_s"),
-])
+@pytest.mark.parametrize(
+    "cfg, match",
+    [
+        ({"adapter": "openpi", "keys": {STATE: "observation/state"}}, "url is required"),
+        ({"adapter": "openpi", "url": "unix:///tmp/x.sock"}, "keys must map"),
+        ({"adapter": "openpi", "url": "http://127.0.0.1:1", "keys": {STATE: "s"}}, "scheme must be ws or unix"),
+        ({"adapter": "openpi", "url": "unix:///tmp/x.sock", "keys": {STATE: "s"}, "serve": "fake"}, "unknown keys"),
+        ({"adapter": "gr00t", "url": "ipc:///tmp/x.sock", "keys": {STATE: "state.a"}}, "action_keys is required"),
+        (
+            {"adapter": "gr00t", "url": "ipc:///tmp/x.sock", "keys": {STATE: "state.a"}, "action_keys": [["a", 0]]},
+            "width >= 1",
+        ),
+        (
+            {"adapter": "gr00t", "url": "tcp://*:5555", "keys": {STATE: "state.a"}, "action_keys": [["a", 6]]},
+            "tcp://host:port",
+        ),
+        (
+            {
+                "adapter": "gr00t",
+                "url": "ipc:///tmp/x.sock",
+                "keys": {STATE: "state.a"},
+                "action_keys": [["a", 6]],
+                "timeout_s": float("nan"),
+            },
+            "timeout_s",
+        ),
+    ],
+)
 def test_a_vendor_policy_config_that_does_not_check_is_refused_by_name(cfg, match):
     with pytest.raises(ConfigError, match=match):
         check_policy_runtime(cfg)

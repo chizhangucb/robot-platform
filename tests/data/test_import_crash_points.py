@@ -10,6 +10,7 @@ stopped right before it, two ways:
 
 Afterwards the state must be one of two: the import is wholly in (every session, its invalid labels, its raw files)
 or wholly out. Then the next import sweeps what is left, and a rebuild from raw alone agrees."""
+
 import os
 import shutil
 from contextlib import contextmanager
@@ -39,14 +40,31 @@ def ep(frozen=False):
     for i in range(30):
         q = np.zeros(3) if frozen else np.array([0.01 * i, 0.02 * i, 0.03 * i])
         a = np.array([0.5 * i] * 3) if frozen else q + 0.01
-        frames.append(SourceFrame(time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source="human",
-                                  action=tuple(a)))
-    return SourceEpisode(source="real", frames=tuple(frames), action_names=("arm/a", "arm/b", "arm/c"), task="t",
-                         rights={"license": "mit", "origin": "test"})
+        frames.append(
+            SourceFrame(
+                time_ns=i * 33_333_333, observations={"arm/joint_states": q}, control_source="human", action=tuple(a)
+            )
+        )
+    return SourceEpisode(
+        source="real",
+        frames=tuple(frames),
+        action_names=("arm/a", "arm/b", "arm/c"),
+        task="t",
+        rights={"license": "mit", "origin": "test"},
+    )
 
 
-STEPS = [(os, "replace"), (os, "rename"), (os, "unlink"), (os, "rmdir"), (os, "mkdir"), (os, "open"), (os, "fsync"),
-         (shutil, "rmtree"), (pq, "write_table")]
+STEPS = [
+    (os, "replace"),
+    (os, "rename"),
+    (os, "unlink"),
+    (os, "rmdir"),
+    (os, "mkdir"),
+    (os, "open"),
+    (os, "fsync"),
+    (shutil, "rmtree"),
+    (pq, "write_table"),
+]
 
 
 @contextmanager
@@ -68,6 +86,7 @@ def faults(at: int | None, mode: str, log: list[str]):
                 state["dead"] = state["dead"] or mode == "crash"
                 raise Stop(f"step {state['n']}")
             return fn(*a, **k)
+
         return step
 
     for m, n in STEPS:
@@ -153,15 +172,18 @@ def test_an_import_stopped_at_every_step_is_all_in_or_all_out_and_the_next_impor
         assert {p.name for p in raw.glob("*.mcap")} == {Path(fresh.session(s).raw_log_key).name for s in after}
         assert not list(raw.glob(".staging-*")), (k, log[-1])
         journals = sorted(journal_dir(raw).glob("*")) if journal_dir(raw).exists() else []
-        assert all(p.suffix == ".json" and read_journal(raw, p.stem).state == COMMITTED for p in journals), \
-            (k, [p.name for p in journals])
+        assert all(p.suffix == ".json" and read_journal(raw, p.stem).state == COMMITTED for p in journals), (
+            k,
+            [p.name for p in journals],
+        )
         # a rebuild of a lost index from raw alone agrees
         again = Index(tmp_path / f"{k}" / "rebuilt")
         assert set(again.rebuild(raw)) == after and again.swept == []
         check(raw, again, after, failing(raw, again))
         table.append((k, log[k - 1] if stopped else "(ran to the end)", "in" if ids else "out", len(a_files)))
-    print("\n".join(f"step {k:>3} {what:<40} import {state:<3} raw files after stop {n}"
-                    for k, what, state, n in table))
+    print(
+        "\n".join(f"step {k:>3} {what:<40} import {state:<3} raw files after stop {n}" for k, what, state, n in table)
+    )
     assert {state for _, _, state, _ in table} == {"in", "out"}  # both sides of the commit point were hit
 
 

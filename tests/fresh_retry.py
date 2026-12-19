@@ -103,8 +103,10 @@ def plan(results: Path, shards: list[str], root: Path = ROOT, run_attempt: str =
         d = results / f"junit-{shard}"
         code, wrote = exit_code(d / f"exit-{shard}.txt")
         if code != 0 and run_attempt and wrote != run_attempt:
-            raise RetryRefused(f"{shard}: its results are from run attempt {wrote or 'unknown'!s}, this is "
-                               f"{run_attempt}: the shard did not report in this attempt")
+            raise RetryRefused(
+                f"{shard}: its results are from run attempt {wrote or 'unknown'!s}, this is "
+                f"{run_attempt}: the shard did not report in this attempt"
+            )
         junit = d / f"junit-{shard}.xml"
         if not junit.is_file():
             raise RetryRefused(f"junit missing: {junit}")
@@ -114,8 +116,10 @@ def plan(results: Path, shards: list[str], root: Path = ROOT, run_attempt: str =
                 raise RetryRefused(f"{shard}: exit 0 but its junit has {len(failed)} failures, {errors} errors")
             continue
         if code != 1:
-            raise RetryRefused(f"{shard}: pytest exit {code} (not test failures: interrupted, internal or usage "
-                               "error, or no tests); never retried")
+            raise RetryRefused(
+                f"{shard}: pytest exit {code} (not test failures: interrupted, internal or usage "
+                "error, or no tests); never retried"
+            )
         if not shard.startswith("timing-"):
             raise RetryRefused(f"{shard}: only timing shards are retried; failed: {', '.join(failed) or 'none'}")
         if errors:
@@ -178,8 +182,21 @@ def run(results: Path, shards: list[str], verdict: Path) -> int:
     run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
 
     def say(outcome: str, tests: list[str], why: str) -> None:
-        verdict.write_text(json.dumps({"outcome": outcome, "runner_class": cls, "runner": line, "tests": tests,
-                                       "run_attempt": run_attempt, "why": why}, indent=1) + "\n", encoding="utf-8")
+        verdict.write_text(
+            json.dumps(
+                {
+                    "outcome": outcome,
+                    "runner_class": cls,
+                    "runner": line,
+                    "tests": tests,
+                    "run_attempt": run_attempt,
+                    "why": why,
+                },
+                indent=1,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     try:
         todo = plan(results, shards, run_attempt=run_attempt)
@@ -197,8 +214,19 @@ def run(results: Path, shards: list[str], verdict: Path) -> int:
     print(f"  this runner: {line}")
     junit = verdict.with_name("junit-fresh-retry.xml").resolve()
     env = {**os.environ, CHILD_ENV: "1"}
-    cmd = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-m", "timing", FRESH_OPTION, "-rA",
-           f"--junitxml={junit}", *tests]
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-m",
+        "timing",
+        FRESH_OPTION,
+        "-rA",
+        f"--junitxml={junit}",
+        *tests,
+    ]
     r = subprocess.run(cmd, cwd=str(ROOT), env=env)
     wrong = one_pass_each(junit, len(tests))
     if r.returncode != 0 or wrong:
@@ -236,8 +264,9 @@ def judge(results: Path, attempts: int, shards: list[str], run_attempt: str) -> 
         if outcome not in ("passed", "failed", "error", "refused"):
             raise RetryRefused(f"attempt {i}: unknown outcome {outcome!r}")
         if str(v.get("run_attempt")) != run_attempt:
-            raise RetryRefused(f"attempt {i}: verdict is from run attempt {v.get('run_attempt')!r}, this is "
-                               f"{run_attempt!r}: stale")
+            raise RetryRefused(
+                f"attempt {i}: verdict is from run attempt {v.get('run_attempt')!r}, this is {run_attempt!r}: stale"
+            )
         if outcome == "refused":
             raise RetryRefused(f"attempt {i} refused: {v.get('why')}")
         if v.get("tests") != want:
@@ -249,15 +278,22 @@ def judge(results: Path, attempts: int, shards: list[str], run_attempt: str) -> 
         seen.append((i, outcome, v.get("runner")))
     passed = [f"attempt {i} on {r}" for i, o, r in seen if o == "passed"]
     if not passed:
-        raise RetryRefused("every attempt landed on a slow runner and failed: no runner that can hold the loop "
-                           "budget judged the tests; rerun the workflow")
+        raise RetryRefused(
+            "every attempt landed on a slow runner and failed: no runner that can hold the loop "
+            "budget judged the tests; rerun the workflow"
+        )
     slow = [f"attempt {i} on {r}" for i, o, r in seen if o == "failed"]
-    return "ok: passed " + "; ".join(passed) + ("" if not slow else "; failed on a slow runner, not counted: "
-                                                + "; ".join(slow))
+    return (
+        "ok: passed "
+        + "; ".join(passed)
+        + ("" if not slow else "; failed on a slow runner, not counted: " + "; ".join(slow))
+    )
 
 
-USAGE = ("usage: fresh_retry.py run RESULTS_DIR SHARD [SHARD ...]\n"
-         "       fresh_retry.py judge RESULTS_DIR ATTEMPTS SHARD [SHARD ...]   (GITHUB_RUN_ATTEMPT set)")
+USAGE = (
+    "usage: fresh_retry.py run RESULTS_DIR SHARD [SHARD ...]\n"
+    "       fresh_retry.py judge RESULTS_DIR ATTEMPTS SHARD [SHARD ...]   (GITHUB_RUN_ATTEMPT set)"
+)
 
 
 def main(argv: list[str]) -> int:

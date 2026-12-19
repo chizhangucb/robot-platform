@@ -8,6 +8,7 @@ call: a call over many episodes (``training_licence_problems``, a grant, an expo
 per-episode check (``use_problem``, ``export_decision``) makes one of its own, so a refusal written between two
 episodes still binds the next. These tests count the index reads the rights code makes.
 """
+
 import inspect
 from pathlib import Path
 
@@ -30,6 +31,8 @@ def _by_rights(stack) -> bool:
     """Whether a snapshot was asked for by ``rplat.data.rights`` itself: the first frame outside the index module.
     A rights frame further up (``settled`` wraps the export's own decision) does not make the export's reads its own."""
     return next((f.filename for f in stack if f.filename != INDEX), None) == RIGHTS
+
+
 STEP_NS = 33_333_333
 
 
@@ -121,8 +124,11 @@ def test_an_export_makes_at_most_one_rights_read_per_call(world, monkeypatch, tm
     from rplat.data.export import base, export_revision
 
     calls, made = collections.Counter(), collections.Counter()
-    for name, mods in (("export_decision", (base,)), ("use_problem", (revision, base)),
-                       ("training_licence_problems", (revision,))):
+    for name, mods in (
+        ("export_decision", (base,)),
+        ("use_problem", (revision, base)),
+        ("training_licence_problems", (revision,)),
+    ):
         real = getattr(revision if name != "export_decision" else base, name)
 
         def wrapped(*a, _real=real, _name=name, **k):

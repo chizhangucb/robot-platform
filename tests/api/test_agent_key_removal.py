@@ -5,6 +5,7 @@
 - key issued, then removal: the key stops verifying;
 - a key the login service still accepts (a removal that died before revoking) reaches nothing through ``Access``.
 """
+
 import pytest
 
 from rplat.adapters.login.fake import FakeLogin
@@ -48,6 +49,7 @@ def test_removal_wins_over_delayed_key_issue(meta, login, owner, monkeypatch):
         removed.append(member_id)
         keys.append(issue(subject))
         return keys[-1]
+
     monkeypatch.setattr(login, "issue_agent_key", delayed_issue)
     with pytest.raises(NotFound, match="removed while its key was issued"):
         writer.add_agent(owner, ws, display_name="worker", roles=[ENGINEER])
@@ -84,6 +86,7 @@ def test_a_key_the_login_still_accepts_reaches_nothing_after_removal(meta, login
 
     def crash(*_):
         raise Crash
+
     monkeypatch.setattr(writer, "_committed", crash)
     with pytest.raises(Crash):
         writer.remove_member(owner, ws, agent["member_id"])

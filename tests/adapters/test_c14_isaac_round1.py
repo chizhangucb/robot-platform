@@ -1,4 +1,5 @@
 """C14, PR 116 review round 1: each finding as a test that fails on 20a4069."""
+
 import os
 import socket
 import sys
@@ -13,8 +14,13 @@ from rplat import assets
 from rplat.adapters.robot.sim6 import HOME
 from rplat.adapters.simulator import isaac_server
 from rplat.adapters.simulator.fake_isaac import MujocoCellBackend, fake_server
-from rplat.adapters.simulator.isaac_lab import (IsaacCellArm, IsaacCellFault, IsaacUnavailable, _scene_digest,
-                                                private_socket)
+from rplat.adapters.simulator.isaac_lab import (
+    IsaacCellArm,
+    IsaacCellFault,
+    IsaacUnavailable,
+    _scene_digest,
+    private_socket,
+)
 from rplat.adapters.simulator.isaac_server import isaac_lab_backend as real
 from rplat.adapters.simulator.isaac_server import server as server_mod
 from rplat.adapters.simulator.isaac_server import wire
@@ -73,7 +79,7 @@ def test_a_frame_that_trickles_in_runs_out_of_its_one_deadline():
 
 def test_a_server_that_trickles_its_hello_reply_is_unavailable_in_time():
     addr = private_socket()
-    path = addr[len("unix://"):]
+    path = addr[len("unix://") :]
     ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     ls.bind(path)
     ls.listen(1)
@@ -113,8 +119,14 @@ class Station:
         return wire.read_frame(self.sock)
 
     def hello(self, hz=50.0):
-        return self.ask("hello", role="follower", control_hz=hz, joints=JOINTS,
-                        asset={"file": "sim6_cell.xml", "sha256": SHA}, scene_digest=_scene_digest(SHA))
+        return self.ask(
+            "hello",
+            role="follower",
+            control_hz=hz,
+            joints=JOINTS,
+            asset={"file": "sim6_cell.xml", "sha256": SHA},
+            scene_digest=_scene_digest(SHA),
+        )
 
 
 @pytest.mark.parametrize("hz", [1e-6, 0.5, 1000.5, 5000.0])
@@ -229,8 +241,17 @@ def test_close_is_bounded_by_close_wait_even_when_the_accept_thread_never_ends(m
 
 
 def test_check_state_refuses_joints_past_the_limits_and_time_that_does_not_move_forward():
-    s = {"tick": 2, "sim_time": 0.04, "joints": [3.0] * 6, "ball": [0.2, -0.08, 0.02, 1, 0, 0, 0],
-         "ball_speed": 0.0, "tray": [0.0, 0.2, 0.0], "settled_s": 0.0, "fault": None, "held": None}
+    s = {
+        "tick": 2,
+        "sim_time": 0.04,
+        "joints": [3.0] * 6,
+        "ball": [0.2, -0.08, 0.02, 1, 0, 0, 0],
+        "ball_speed": 0.0,
+        "tray": [0.0, 0.2, 0.0],
+        "settled_s": 0.0,
+        "fault": None,
+        "held": None,
+    }
     lo, hi = [-1.9] * 6, [1.9] * 6
     with pytest.raises(wire.WireError, match="past the cell's limits by more than 0.02 rad: joint 0 = 3.0"):
         wire.check_state(s, 6, lo=lo, hi=hi)
@@ -256,10 +277,13 @@ def armed():
             arm.disconnect()
 
 
-@pytest.mark.parametrize("change,why", [
-    (lambda s: {**s, "joints": [3.0] * 6}, "past the cell's limits"),
-    (lambda s: {**s, "sim_time": 0.0}, "does not move forward"),
-])
+@pytest.mark.parametrize(
+    "change,why",
+    [
+        (lambda s: {**s, "joints": [3.0] * 6}, "past the cell's limits"),
+        (lambda s: {**s, "sim_time": 0.0}, "does not move forward"),
+    ],
+)
 def test_the_station_never_saves_a_state_it_cannot_account_for(armed, monkeypatch, change, why):
     srv, arm, s0 = armed
     good = np.asarray(HOME) + 0.0005
@@ -300,8 +324,9 @@ def test_an_ok_reply_without_a_state_is_named(armed, monkeypatch, op):
 
 
 def test_the_real_server_names_mujoco_when_it_is_missing():
-    got = real.requirement_problems(gpus="NVIDIA L40S, 46068", has_isaaclab=True, visible=None,
-                                    has=lambda pkg: pkg != "mujoco")
+    got = real.requirement_problems(
+        gpus="NVIDIA L40S, 46068", has_isaaclab=True, visible=None, has=lambda pkg: pkg != "mujoco"
+    )
     assert len(got) == 1 and got[0].startswith("missing package mujoco in Isaac Lab's Python")
 
 
@@ -355,8 +380,13 @@ def _stub_isaaclab(monkeypatch, made):
     assets_mod.RigidObject, assets_mod.RigidObjectCfg = _Any, _Any
     pkg = types.ModuleType("isaaclab")
     pkg.sim, pkg.assets = sim, assets_mod
-    for name, mod in (("isaaclab", pkg), ("isaaclab.sim", sim), ("isaaclab.sim.converters", conv),
-                      ("isaaclab.assets", assets_mod), ("torch", types.ModuleType("torch"))):
+    for name, mod in (
+        ("isaaclab", pkg),
+        ("isaaclab.sim", sim),
+        ("isaaclab.sim.converters", conv),
+        ("isaaclab.assets", assets_mod),
+        ("torch", types.ModuleType("torch")),
+    ):
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(real, "read_gpus", lambda: "NVIDIA L40S, 46068")
 
@@ -367,8 +397,13 @@ def test_each_build_removes_the_usd_of_the_one_before_and_close_removes_the_last
     b = object.__new__(real.IsaacLabBackend)  # no AppLauncher: Isaac Sim is not here
     b._app, b._sim, b._usd_dir = _Any(), None, None
     b._held, b._fault, b._settled = None, None, 0.0
-    hello = {"control_hz": 50.0, "joints": JOINTS, "asset": {"file": "sim6_cell.xml", "sha256": SHA},
-             "scene_digest": _scene_digest(SHA), "role": "follower"}
+    hello = {
+        "control_hz": 50.0,
+        "joints": JOINTS,
+        "asset": {"file": "sim6_cell.xml", "sha256": SHA},
+        "scene_digest": _scene_digest(SHA),
+        "role": "follower",
+    }
     for _ in range(3):
         facts = b.build(hello)
         assert facts["scene_digest"] == _scene_digest(SHA) and facts["gpu"] == "NVIDIA L40S, 46068"

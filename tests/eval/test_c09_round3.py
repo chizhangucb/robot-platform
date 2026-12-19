@@ -3,6 +3,7 @@ the defaults spelled out, 2 and 2.0) are one judge, so separation between valida
 dodged by respelling a config; a genuinely different config is still a different judge.
 
 Each test here fails on b5389f4."""
+
 from __future__ import annotations
 
 import pytest
@@ -22,9 +23,15 @@ from rplat.station.snapshot import LOCAL_WORKSPACE_ID as WS
 MIXED = ["success", "failure"] * 25
 
 #: value-judge configs that all build the adapter's default model
-DEFAULT_SPELLINGS = [{}, {"bias": 2}, {"bias": 2.0}, {"abstain": DEFAULT_ABSTAIN}, {"bias": DEFAULT_BIAS, "abstain": 0.1},
-                     {"weights": {k: int(v) for k, v in DEFAULT_WEIGHTS.items()}, "bias": 2, "abstain": 0.1},
-                     {"abstain": 0.10000000000000001, "bias": 2.0}]
+DEFAULT_SPELLINGS = [
+    {},
+    {"bias": 2},
+    {"bias": 2.0},
+    {"abstain": DEFAULT_ABSTAIN},
+    {"bias": DEFAULT_BIAS, "abstain": 0.1},
+    {"weights": {k: int(v) for k, v in DEFAULT_WEIGHTS.items()}, "bias": 2, "abstain": 0.1},
+    {"abstain": 0.10000000000000001, "bias": 2.0},
+]
 #: respellings of the default that reviewers used to dodge separation (r3_sep.sh)
 RESPELLED = [{"bias": 2.0}, {"bias": 2}, {"abstain": 0.1}]
 
@@ -47,8 +54,9 @@ def value_rec(plat, config, name="value"):
 
 def validate_on(plat, idx, rec, sids):
     items = jv.evidence_from_index(idx, sids, WS, meta=plat.meta)
-    report = jv.validate(plat.meta.get(Judge, rec.id), "sim_truth", items,
-                         session_digests={s: idx.session(s).raw_sha256 for s in sids})
+    report = jv.validate(
+        plat.meta.get(Judge, rec.id), "sim_truth", items, session_digests={s: idx.session(s).raw_sha256 for s in sids}
+    )
     saved, _, problem = jv.record(plat.meta, plat.meta.get_versioned(Judge, rec.id), report, index=idx)
     assert problem == "" and report.passed
     return saved
@@ -56,18 +64,37 @@ def validate_on(plat, idx, rec, sids):
 
 def score(plat, idx, rec, sid, eps):
     """``rec`` records its own calls on every episode of ``sid``; a stored plan and bare trials carrying them."""
-    calls = {it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome
-             for it in jv.evidence_from_index(idx, [sid], WS)}
+    calls = {
+        it.episode_id: jv.adapter_for(rec).judge(it.evidence).outcome for it in jv.evidence_from_index(idx, [sid], WS)
+    }
     for ep in eps:
         jv.record_verdict(plat.meta, idx, rec, ep, calls[ep])
     a, b = new_id("ck"), new_id("ck")
-    plan = plat.meta.put(build_plan(workspace_id=WS, task_id=new_id("task"), task_version=1, station_id=new_id("sta"),
-                                    initial_conditions=[InitialCondition(seed=i) for i in range(len(eps) // 2)],
-                                    checkpoint_ids=[a, b]))
-    trials = [plat.meta.put(Trial(workspace_id=WS, plan_id=plan.id, index=s.index, checkpoint_id=s.checkpoint_id,
-                                  station_id=s.station_id, initial_condition=s.initial_condition,
-                                  success=calls[eps[s.index]] == "success", episode_id=eps[s.index]))
-              for s in plan.trials]
+    plan = plat.meta.put(
+        build_plan(
+            workspace_id=WS,
+            task_id=new_id("task"),
+            task_version=1,
+            station_id=new_id("sta"),
+            initial_conditions=[InitialCondition(seed=i) for i in range(len(eps) // 2)],
+            checkpoint_ids=[a, b],
+        )
+    )
+    trials = [
+        plat.meta.put(
+            Trial(
+                workspace_id=WS,
+                plan_id=plan.id,
+                index=s.index,
+                checkpoint_id=s.checkpoint_id,
+                station_id=s.station_id,
+                initial_condition=s.initial_condition,
+                success=calls[eps[s.index]] == "success",
+                episode_id=eps[s.index],
+            )
+        )
+        for s in plan.trials
+    ]
     return plan, trials, a, b
 
 
@@ -88,8 +115,15 @@ def test_negative_zero_and_zero_are_one_config(plat):
 
 def test_a_vlm_judge_spelled_with_its_defaults_is_the_same_judge(plat):
     a = plat.meta.put(Judge(workspace_id=WS, name="vlm", kind="model", adapter="vlm"))
-    b = plat.meta.put(Judge(workspace_id=WS, name="vlm2", kind="model", adapter="vlm",
-                            config={"model": f" {DEFAULT_MODEL} ", "timeout_s": int(TIMEOUT_S)}))
+    b = plat.meta.put(
+        Judge(
+            workspace_id=WS,
+            name="vlm2",
+            kind="model",
+            adapter="vlm",
+            config={"model": f" {DEFAULT_MODEL} ", "timeout_s": int(TIMEOUT_S)},
+        )
+    )
     assert jv.judge_digest(a) == jv.judge_digest(b)
 
 
@@ -121,8 +155,10 @@ def test_r3_sep_a_respelled_twin_cannot_score_the_originals_validation_session(p
     validate_on(plat, idx, j1, [v])
     validate_on(plat, idx, j2, [w])
     plan, trials, a, b = score(plat, idx, j2, v, ev)
-    with pytest.raises(ResultError, match=f"judge {j2.id} does not count: validation and scoring must use separate "
-                                          f"sessions: session {v}"):
+    with pytest.raises(
+        ResultError,
+        match=f"judge {j2.id} does not count: validation and scoring must use separate sessions: session {v}",
+    ):
         compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
@@ -135,23 +171,26 @@ def test_r3_circular_each_twin_scoring_the_others_validation_session_is_refused(
     validate_on(plat, idx, j2, [w])
     for j, sid, eps in ((j1, w, ew), (j2, v, ev)):
         plan, trials, a, b = score(plat, idx, j, sid, eps)
-        with pytest.raises(ResultError, match=f"judge {j.id} does not count: validation and scoring must use "
-                                              f"separate sessions: session {sid}"):
+        with pytest.raises(
+            ResultError,
+            match=f"judge {j.id} does not count: validation and scoring must use separate sessions: session {sid}",
+        ):
             compare(plan, trials, a, b, meta=plat.meta, index=idx)
 
 
-@pytest.mark.parametrize("twin", [{}, {"abstain": 0.10000000000000001, "bias": 2.0}, {"bias": 2}],
-                         ids=lambda c: str(c))
+@pytest.mark.parametrize("twin", [{}, {"abstain": 0.10000000000000001, "bias": 2.0}, {"bias": 2}], ids=lambda c: str(c))
 def test_r3_probe_9b_an_equal_config_twin_cannot_be_validated_on_a_session_the_original_scored(plat, idx, twin):
     j3 = value_rec(plat, {"abstain": 0.1})
     s, es = write_session(plat, MIXED)
     score(plat, idx, j3, s, es)
     j4 = value_rec(plat, twin, name="value-twin")
     items = jv.evidence_from_index(idx, [s], WS, meta=plat.meta)
-    report = jv.validate(plat.meta.get(Judge, j4.id), "sim_truth", items,
-                         session_digests={s: idx.session(s).raw_sha256})
-    with pytest.raises(jv.ValidationRefused, match=f"separate sessions: session {s} holds trials or outcomes judge "
-                                                   f"{j3.id} scored"):
+    report = jv.validate(
+        plat.meta.get(Judge, j4.id), "sim_truth", items, session_digests={s: idx.session(s).raw_sha256}
+    )
+    with pytest.raises(
+        jv.ValidationRefused, match=f"separate sessions: session {s} holds trials or outcomes judge {j3.id} scored"
+    ):
         jv.record(plat.meta, plat.meta.get_versioned(Judge, j4.id), report, index=idx)
     assert plat.meta.get(Judge, j4.id).validated is False
 

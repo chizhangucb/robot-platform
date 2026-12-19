@@ -1,5 +1,6 @@
 """Lesson: warm-up before start, policy state reset at every episode (A10 on A06's loop). The trained policy's first
 call happens before the episode starts and is recorded; every episode starts from a reset policy."""
+
 from a10_kit import loop_rig, run_one
 
 from rplat.data.session import SessionReader
@@ -10,8 +11,11 @@ from rplat.schema import Checkpoint
 
 def test_each_episode_is_preceded_by_a_warm_up_and_a_reset(trained, tmp_path):
     op = open_checkpoint(trained.platform.meta, trained.platform.blob, trained.outcome.checkpoint.id)
-    lat.record(trained.platform.meta, op.checkpoint.id,
-               lat.benchmark(op.policy, artifact_sha256=trained.outcome.artifact_sha256, calls=lat.MIN_CALLS, warmup=5))
+    lat.record(
+        trained.platform.meta,
+        op.checkpoint.id,
+        lat.benchmark(op.policy, artifact_sha256=trained.outcome.artifact_sha256, calls=lat.MIN_CALLS, warmup=5),
+    )
     resets = []
     real = op.policy.reset
 

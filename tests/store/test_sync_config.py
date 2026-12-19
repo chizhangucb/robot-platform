@@ -1,5 +1,6 @@
 """The server a station syncs into: read from its own config, never from the station's settings, never the
 station's own store, and named without a secret."""
+
 import os
 
 import pytest
@@ -16,8 +17,11 @@ def write(tmp_path, text, name="server.yaml"):
 
 
 def sqlite_server(tmp_path, extra=""):
-    return write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/srv/meta.db}}}}\n"
-                           f"blob: {{adapter: local, config: {{root: {tmp_path}/srv/blobs}}}}\n{extra}")
+    return write(
+        tmp_path,
+        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/srv/meta.db}}}}\n"
+        f"blob: {{adapter: local, config: {{root: {tmp_path}/srv/blobs}}}}\n{extra}",
+    )
 
 
 def test_the_station_settings_never_apply_to_the_server(tmp_path, monkeypatch):
@@ -39,32 +43,45 @@ def test_a_server_config_names_both_stores_and_every_path(tmp_path):
     with pytest.raises(ConfigError, match="names its own blob store"):
         ServerSpec.load(write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/m.db}}}}\n"))
     with pytest.raises(ConfigError, match="must give path itself"):
-        ServerSpec.load(write(tmp_path, "meta: {adapter: sqlite}\n"
-                                        f"blob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n"))
+        ServerSpec.load(
+            write(tmp_path, f"meta: {{adapter: sqlite}}\nblob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n")
+        )
     with pytest.raises(ConfigError, match="must give root itself"):
-        ServerSpec.load(write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/m.db}}}}\n"
-                                        "blob: {adapter: local}\n"))
+        ServerSpec.load(
+            write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/m.db}}}}\nblob: {{adapter: local}}\n")
+        )
     with pytest.raises(ConfigError, match="unknown keys"):
         ServerSpec.load(write(tmp_path, "metas: {}\n"))
     with pytest.raises(ConfigError, match="no adapter"):
-        ServerSpec.load(write(tmp_path, f"meta: {{adapter: nosuch, config: {{path: {tmp_path}/m.db}}}}\n"
-                                        f"blob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n"))
+        ServerSpec.load(
+            write(
+                tmp_path,
+                f"meta: {{adapter: nosuch, config: {{path: {tmp_path}/m.db}}}}\n"
+                f"blob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n",
+            )
+        )
     with pytest.raises(ConfigError, match="no such server config"):
         ServerSpec.load(tmp_path / "missing.yaml")
 
 
 def test_a_fake_store_is_refused_unless_fakes_are_allowed(tmp_path, monkeypatch):
     monkeypatch.delenv("RPLAT_ALLOW_FAKES", raising=False)
-    p = write(tmp_path, "meta: {adapter: fake}\n" f"blob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n")
+    p = write(tmp_path, f"meta: {{adapter: fake}}\nblob: {{adapter: local, config: {{root: {tmp_path}/b}}}}\n")
     with pytest.raises(ConfigError, match="fake"):
         ServerSpec.load(p)
 
 
 def test_a_server_is_named_without_its_password(tmp_path):
     def spec(pw, host="db.example"):
-        return ServerSpec.load(write(tmp_path, f"meta: {{adapter: postgres, config: {{url: "
-                                               f"'postgresql://rplat:{pw}@{host}:5432/rplat'}}}}\n"
-                                               "blob: {adapter: local, config: {root: /srv/blobs}}\n", f"{pw}.yaml"))
+        return ServerSpec.load(
+            write(
+                tmp_path,
+                f"meta: {{adapter: postgres, config: {{url: "
+                f"'postgresql://rplat:{pw}@{host}:5432/rplat'}}}}\n"
+                "blob: {adapter: local, config: {root: /srv/blobs}}\n",
+                f"{pw}.yaml",
+            )
+        )
 
     a, b, c = spec("hunter2secret"), spec("other0secret"), spec("hunter2secret", "db2.example")
     assert a.identity == b.identity != c.identity
@@ -73,11 +90,19 @@ def test_a_server_is_named_without_its_password(tmp_path):
 
 def test_the_station_own_store_is_refused_before_anything_connects(tmp_path):
     station = Platform.ephemeral(tmp_path / "station")
-    own_meta = write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/station/meta.db}}}}\n"
-                               f"blob: {{adapter: local, config: {{root: {tmp_path}/srv/blobs}}}}\n", "a.yaml")
+    own_meta = write(
+        tmp_path,
+        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/station/meta.db}}}}\n"
+        f"blob: {{adapter: local, config: {{root: {tmp_path}/srv/blobs}}}}\n",
+        "a.yaml",
+    )
     assert "this station's own" in ServerSpec.load(own_meta).problem_with(station)
-    in_home = write(tmp_path, f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/srv/meta.db}}}}\n"
-                              f"blob: {{adapter: local, config: {{root: {tmp_path}/station}}}}\n", "b.yaml")
+    in_home = write(
+        tmp_path,
+        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/srv/meta.db}}}}\n"
+        f"blob: {{adapter: local, config: {{root: {tmp_path}/station}}}}\n",
+        "b.yaml",
+    )
     assert "overlaps this station's home" in ServerSpec.load(in_home).problem_with(station)
     ok = sqlite_server(tmp_path)
     assert ServerSpec.load(ok).problem_with(station) is None

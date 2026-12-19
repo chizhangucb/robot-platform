@@ -1,4 +1,5 @@
 """Raw session files: write then read, chunks, commits, sealing, crash and recovery (ADR 0007)."""
+
 import hashlib
 import os
 import signal
@@ -45,8 +46,17 @@ def test_write_then_read_is_equal(tmp_path):
         w.action_commanded("follower", t, [p + 0.01 for p in pos])
         w.action_applied("follower", t + 2000, [p + 0.005 for p in pos])
         call = new_id("pc")
-        w.control_step("follower", t, i, control_source="policy", takeover_phase="autonomous", policy_call_id=call,
-                       chunk_offset=i % 5, flags=["clamped"] if i % 3 == 0 else [], applied_time_ns=t + 2000)
+        w.control_step(
+            "follower",
+            t,
+            i,
+            control_source="policy",
+            takeover_phase="autonomous",
+            policy_call_id=call,
+            chunk_offset=i % 5,
+            flags=["clamped"] if i % 3 == 0 else [],
+            applied_time_ns=t + 2000,
+        )
         sent.append((t, pos, call, i % 5, ["clamped"] if i % 3 == 0 else []))
     w.end_episode(t_ns=clock.t)
     t = clock.tick(STEP)
@@ -69,9 +79,16 @@ def test_write_then_read_is_equal(tmp_path):
     frames = list(r.frames())
     assert len(frames) == 12 and all(isinstance(f, Frame) for f in frames)
     for f, (t, pos, call, off, flags) in zip(frames, sent):
-        assert (f.log_time_ns, f.episode_id, f.policy_call_id, f.chunk_offset, list(f.flags)) == (t, ep, call, off, flags)
+        assert (f.log_time_ns, f.episode_id, f.policy_call_id, f.chunk_offset, list(f.flags)) == (
+            t,
+            ep,
+            call,
+            off,
+            flags,
+        )
         assert f.commanded == pytest.approx([p + 0.01 for p in pos]) and f.applied == pytest.approx(
-            [p + 0.005 for p in pos])
+            [p + 0.005 for p in pos]
+        )
         assert f.applied_time_ns == t + 2000 and f.write_time_ns is not None and f.write_time_ns >= f.log_time_ns
     assert [f.step for f in frames] == list(range(12))
     ev = r.events()
@@ -84,8 +101,13 @@ def test_sequence_is_a_per_channel_counter_from_zero(tmp_path):
     record_episode(w, clock, steps=5)
     w.close()
     r = SessionReader(tmp_path / "s.mcap")
-    for topic in ("/arm/follower/joint_states", "/arm/follower/control_step", "/camera/cam_top/image/compressed",
-                  EVENTS, COMMITS):
+    for topic in (
+        "/arm/follower/joint_states",
+        "/arm/follower/control_step",
+        "/camera/cam_top/image/compressed",
+        EVENTS,
+        COMMITS,
+    ):
         seqs = [m.sequence for m in r.messages([topic], decode=False)]
         assert seqs == list(range(len(seqs))), topic
     seen = [(m.topic, m.sequence) for m in r.messages()]
@@ -211,7 +233,8 @@ def test_the_commit_lists_the_last_sequence_of_every_topic(tmp_path):
     assert last["/arm/follower/control_step"] == 6 and last["/arm/follower/joint_states"] == 7
     assert last[EVENTS] == 1 and WRITE_TIMES not in last and COMMITS not in last  # the commit itself is not yet in
     assert (c["start_log_time_ns"], c["end_log_time_ns"]) == tuple(
-        e["log_time_ns"] for e in r.events() if e["type"] in ("episode_start", "episode_end"))
+        e["log_time_ns"] for e in r.events() if e["type"] in ("episode_start", "episode_end")
+    )
 
 
 def test_a_lagging_stream_times_out_after_half_a_second_and_is_listed(tmp_path):
@@ -259,8 +282,9 @@ def test_a_sample_from_inside_a_committed_episode_is_written_but_dropped_from_it
     r = SessionReader(tmp_path / "s.mcap")
     ev = r.events()
     dropped = [e for e in ev if e["type"] == "late_sample_dropped"]
-    assert [d["data"] for d in dropped] == [{"episode_id": ep, "topic": "/camera/cam_top/image/compressed",
-                                             "sequence": seq}]
+    assert [d["data"] for d in dropped] == [
+        {"episode_id": ep, "topic": "/camera/cam_top/image/compressed", "sequence": seq}
+    ]
     assert any(m.sequence == seq for m in r.messages(["/camera/cam_top/image/compressed"]))  # still in the file
     commit = [e for e in ev if e["type"] == "episode_commit"][0]["data"]
     assert commit["last_sequence"]["/camera/cam_top/image/compressed"] < seq  # and outside the episode's range
@@ -293,9 +317,13 @@ def test_a_sealed_file_refuses_writes_and_cannot_be_opened_again(tmp_path):
     record_episode(w, clock, steps=3)
     w.close()
     digest = sha256_file(path)
-    for call in (lambda: w.joint_states("follower", clock.t, [0.0] * 3), lambda: w.image("cam_top", clock.t, jpeg(1)),
-                 lambda: w.event("clock_sync", {}), lambda: w.begin_episode(new_id("ep"), source="sim"),
-                 lambda: w.add_camera("cam_x")):
+    for call in (
+        lambda: w.joint_states("follower", clock.t, [0.0] * 3),
+        lambda: w.image("cam_top", clock.t, jpeg(1)),
+        lambda: w.event("clock_sync", {}),
+        lambda: w.begin_episode(new_id("ep"), source="sim"),
+        lambda: w.add_camera("cam_x"),
+    ):
         with pytest.raises(SealedError):
             call()
     w.close()  # closing twice is fine
@@ -404,10 +432,13 @@ def test_killing_the_station_mid_episode_loses_at_most_that_episode(tmp_path):
     path = tmp_path / "s.mcap"
     tests = os.path.dirname(__file__)
     src = os.path.join(os.path.dirname(os.path.dirname(tests)), "src")
-    code = CHILD.format(tests=tests, path=str(path)).replace("from data_helpers import *",
-                                                              "from data_helpers import *\nfrom pathlib import Path\nfrom rplat.schema import new_id")
-    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
-                         env={**os.environ, "PYTHONPATH": src})
+    code = CHILD.format(tests=tests, path=str(path)).replace(
+        "from data_helpers import *",
+        "from data_helpers import *\nfrom pathlib import Path\nfrom rplat.schema import new_id",
+    )
+    p = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": src}
+    )
     committed = []
     try:
         for line in p.stdout:
@@ -441,11 +472,27 @@ def test_policy_chunks_and_predicted_futures_sit_on_their_adr_topics(tmp_path):
     s = w.joint_states("follower", t_obs, [0.0] * 3)
     t_resp = clock.tick(20_000_000)
     pc = new_id("pc")
-    w.chunk(t_resp, policy_call_id=pc, checkpoint_id=new_id("ck"), names=[f"follower/{j}" for j in JOINTS],
-            horizon=2, dt=0.033, data=[0.1] * 6, request_ns=t_obs, obs_capture_ns=t_obs,
-            observations=[("/arm/follower/joint_states", t_obs, s)])
-    w.predicted_states(t_resp, policy_call_id=pc, names=["follower/shoulder_pan"], horizon=2, dt=0.033,
-                       data=[0.1, 0.2], obs_capture_ns=t_obs)
+    w.chunk(
+        t_resp,
+        policy_call_id=pc,
+        checkpoint_id=new_id("ck"),
+        names=[f"follower/{j}" for j in JOINTS],
+        horizon=2,
+        dt=0.033,
+        data=[0.1] * 6,
+        request_ns=t_obs,
+        obs_capture_ns=t_obs,
+        observations=[("/arm/follower/joint_states", t_obs, s)],
+    )
+    w.predicted_states(
+        t_resp,
+        policy_call_id=pc,
+        names=["follower/shoulder_pan"],
+        horizon=2,
+        dt=0.033,
+        data=[0.1, 0.2],
+        obs_capture_ns=t_obs,
+    )
     w.predicted_frame("cam_top", t_resp, policy_call_id=pc, offset=3, dt=0.033, image=jpeg(5), obs_capture_ns=t_obs)
     w.close()
     r = SessionReader(tmp_path / "s.mcap")
@@ -541,8 +588,9 @@ def test_garbage_after_the_last_whole_chunk_is_a_torn_tail(tmp_path):
         p.write_bytes(data)
         rec = recover_unsealed(p)
         assert rec.torn and SessionReader(rec.path).sealed
-        assert [e["data"]["episode_id"] for e in SessionReader(rec.path).events()
-                if e["type"] == "episode_commit"] == [e1]
+        assert [e["data"]["episode_id"] for e in SessionReader(rec.path).events() if e["type"] == "episode_commit"] == [
+            e1
+        ]
 
 
 def test_recovery_reads_a_big_file_as_a_stream_not_all_at_once(tmp_path):
@@ -665,8 +713,10 @@ def test_existing_recovery_metadata_is_checked_field_by_field(tmp_path, field):
         if name == META_RECOVERY:
             data[field] = "wrong"
         fw.metadata(name, data)
-    ids = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding, c.metadata)
-           for cid, c in raw.channels.items()}
+    ids = {
+        cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding, c.metadata)
+        for cid, c in raw.channels.items()
+    }
     for m in raw.iter_messages():
         fw.add(ids[m.channel.id], m.log_time, m.publish_time, m.sequence, m.data)
     fw.finish()

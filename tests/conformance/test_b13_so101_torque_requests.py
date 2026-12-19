@@ -2,6 +2,7 @@
 
 Grok self-check finding: ``set_torque("off")`` went through ``bool(...)`` and turned torque on. Here, not under
 tests/adapters, because only the conformance tests may make raw torque writes to a fake."""
+
 import pytest
 
 from rplat.adapters.robot._fake_feetech import FakeFeetechBus

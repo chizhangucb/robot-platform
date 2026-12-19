@@ -1,4 +1,5 @@
 """supabase/migrations matches the tables the SQL adapters use, and the Postgres adapter refuses the transaction pooler."""
+
 import re
 from pathlib import Path
 
@@ -29,9 +30,14 @@ def test_every_table_and_column_is_in_a_migration():
         assert t.name in have, f"no migration creates {t.name}"
         for c in t.columns:
             assert re.search(rf"\b{c.name}\b", have[t.name]), f"{t.name}.{c.name} is not in the migration"
-            assert c.nullable == ("not null" not in next(
-                (ln for ln in have[t.name].splitlines() if re.match(rf"\s*{c.name}\s", ln)), "")) or c.primary_key, (
-                f"{t.name}.{c.name} nullability differs")
+            assert (
+                c.nullable
+                == (
+                    "not null"
+                    not in next((ln for ln in have[t.name].splitlines() if re.match(rf"\s*{c.name}\s", ln)), "")
+                )
+                or c.primary_key
+            ), f"{t.name}.{c.name} nullability differs"
 
 
 def test_every_index_is_in_a_migration():
@@ -46,7 +52,9 @@ def test_migrations_use_no_em_dash():
     assert chr(0x2014) not in "".join(f.read_text() for f in MIGRATIONS.glob("*.sql"))
 
 
-@pytest.mark.parametrize("url", ["postgresql://u:p@h:6543/postgres", "postgres://u:p@aws-0-x.pooler.supabase.com:6543/postgres"])
+@pytest.mark.parametrize(
+    "url", ["postgresql://u:p@h:6543/postgres", "postgres://u:p@aws-0-x.pooler.supabase.com:6543/postgres"]
+)
 def test_the_transaction_pooler_is_refused(url):
     from rplat.adapters.meta.postgres import check_session_url
 

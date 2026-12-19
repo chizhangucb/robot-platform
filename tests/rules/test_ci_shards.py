@@ -53,18 +53,21 @@ def test_module_outside_tests_is_refused(tmp_path):
 # ---- which modules run alone ----
 
 
-@pytest.mark.parametrize("rel", [
-    "station/test_station_jitter_perf.py",  # timing directory and name
-    "station/test_station_snapshot.py",  # whole timing directory
-    "store/test_quota.py",  # p95 on perf_counter, failed on main run 49367357361
-    "store/test_scope_lineage.py",  # perf_counter budget
-    "api/test_access_review_r3.py",  # perf_counter budget
-    "schema/test_schema_hardening.py",  # perf_counter budget
-    "safety/test_review_edges.py",  # monotonic deadline loop
-    "data/test_raw_perf.py",
-    "data/test_retention_fence.py",  # orders two threads with a real sleep
-    "lessons/motion_safety/test_abnormal_exit_holds_with_torque_on_and_sends_nothing.py",  # real sleeps
-])
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "station/test_station_jitter_perf.py",  # timing directory and name
+        "station/test_station_snapshot.py",  # whole timing directory
+        "store/test_quota.py",  # p95 on perf_counter, failed on main run 49367357361
+        "store/test_scope_lineage.py",  # perf_counter budget
+        "api/test_access_review_r3.py",  # perf_counter budget
+        "schema/test_schema_hardening.py",  # perf_counter budget
+        "safety/test_review_edges.py",  # monotonic deadline loop
+        "data/test_raw_perf.py",
+        "data/test_retention_fence.py",  # orders two threads with a real sleep
+        "lessons/motion_safety/test_abnormal_exit_holds_with_torque_on_and_sends_nothing.py",  # real sleeps
+    ],
+)
 def test_timing_modules_are_marked(rel):
     assert ci_shards.is_timing_module(TESTS / rel)
 
@@ -77,8 +80,9 @@ def test_plain_modules_are_not_marked(rel):
 def test_every_module_asserting_on_the_clock_is_marked():
     """Any module that reads a wall clock for a figure, or sleeps to order threads, runs alone. New perf tests
     get this for free."""
-    clocky = [m for m in MODULES
-              if any(w in m.read_text(encoding="utf-8") for w in ("perf_counter", "monotonic", "sleep("))]
+    clocky = [
+        m for m in MODULES if any(w in m.read_text(encoding="utf-8") for w in ("perf_counter", "monotonic", "sleep("))
+    ]
     assert clocky
     assert [m for m in clocky if not ci_shards.is_timing_module(m)] == []
 
@@ -94,7 +98,8 @@ def write_results(root, collected="3294 tests collected in 16.53s", shards=None)
         d = root / f"junit-{name}"
         d.mkdir()
         (d / f"junit-{name}.xml").write_text(
-            f'<?xml version="1.0"?><testsuites><testsuite name="pytest" tests="{n}" skipped="1"/></testsuites>')
+            f'<?xml version="1.0"?><testsuites><testsuite name="pytest" tests="{n}" skipped="1"/></testsuites>'
+        )
 
 
 def test_count_ok(tmp_path):
@@ -117,39 +122,48 @@ def test_count_accepts_collect_line_with_warnings(tmp_path):
     assert sc.check(tmp_path).startswith("ok")
 
 
-@pytest.mark.parametrize("shards,match", [
-    ({"timing-1": 703, "timing-2": 394, "rest-1": 1252, "rest-2": 944}, "ran 3293 tests"),  # one lost
-    ({"timing-1": 703, "timing-2": 394, "rest-1": 1252, "rest-2": 946}, "ran 3295 tests"),  # one twice
-    ({"timing-1": 703, "timing-2": 394, "rest-1": 2197}, "expected 4 shard results, found 3"),  # a shard missing
-    ({}, "no shard results"),
-])
+@pytest.mark.parametrize(
+    "shards,match",
+    [
+        ({"timing-1": 703, "timing-2": 394, "rest-1": 1252, "rest-2": 944}, "ran 3293 tests"),  # one lost
+        ({"timing-1": 703, "timing-2": 394, "rest-1": 1252, "rest-2": 946}, "ran 3295 tests"),  # one twice
+        ({"timing-1": 703, "timing-2": 394, "rest-1": 2197}, "expected 4 shard results, found 3"),  # a shard missing
+        ({}, "no shard results"),
+    ],
+)
 def test_count_mismatch_is_refused(tmp_path, shards, match):
     write_results(tmp_path, shards=shards)
     with pytest.raises(sc.CountRefused, match=match):
         sc.check(tmp_path, 4)
 
 
-@pytest.mark.parametrize("collected,match", [
-    (None, "missing"),
-    ("", "ambiguous"),
-    ("no tests ran in 0.01s", "unreadable"),
-    ("ERROR collecting tests/x.py", "unreadable"),
-    ("3294 tests collected in 1s\n3294 tests collected in 1s", "ambiguous"),
-    ("1 test collected, 1 error in 0.04s", "collection errors"),  # an unimportable module is not counted
-    ("3294 tests collected, 2 errors in 1s", "collection errors"),
-])
+@pytest.mark.parametrize(
+    "collected,match",
+    [
+        (None, "missing"),
+        ("", "ambiguous"),
+        ("no tests ran in 0.01s", "unreadable"),
+        ("ERROR collecting tests/x.py", "unreadable"),
+        ("3294 tests collected in 1s\n3294 tests collected in 1s", "ambiguous"),
+        ("1 test collected, 1 error in 0.04s", "collection errors"),  # an unimportable module is not counted
+        ("3294 tests collected, 2 errors in 1s", "collection errors"),
+    ],
+)
 def test_bad_collected_count_is_refused(tmp_path, collected, match):
     write_results(tmp_path, collected=collected, shards={"a": 3294})
     with pytest.raises(sc.CountRefused, match=match):
         sc.check(tmp_path)
 
 
-@pytest.mark.parametrize("xml,match", [
-    ("not xml", "unreadable"),
-    ("<testsuites/>", "no testsuite"),
-    ('<testsuites><testsuite name="pytest"/></testsuites>', "no test count"),
-    ('<testsuites><testsuite name="pytest" tests="NaN"/></testsuites>', "no test count"),
-])
+@pytest.mark.parametrize(
+    "xml,match",
+    [
+        ("not xml", "unreadable"),
+        ("<testsuites/>", "no testsuite"),
+        ('<testsuites><testsuite name="pytest"/></testsuites>', "no test count"),
+        ('<testsuites><testsuite name="pytest" tests="NaN"/></testsuites>', "no test count"),
+    ],
+)
 def test_bad_junit_is_refused(tmp_path, xml, match):
     write_results(tmp_path, shards={"a": 1})
     (tmp_path / "junit-a" / "junit-a.xml").write_text(xml)
@@ -175,13 +189,16 @@ def test_workflow_matrix_covers_every_shard_once():
     import re
 
     import yaml
+
     wf = yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
     matrix = jobs["test"]["strategy"]["matrix"]["include"]
     seen = []
     for entry in matrix:
-        m = re.fullmatch(r'-m "(timing|not timing) and not slow" --shard ([0-9]+)/([0-9]+)( -n auto --dist worksteal)?',
-                         entry["args"])
+        m = re.fullmatch(
+            r'-m "(timing|not timing) and not slow" --shard ([0-9]+)/([0-9]+)( -n auto --dist worksteal)?',
+            entry["args"],
+        )
         assert m, entry
         timing = m.group(1) == "timing"
         assert timing == (m.group(4) is None), f"timing shards run serially, the rest with xdist: {entry}"
@@ -197,12 +214,17 @@ def test_workflow_matrix_covers_every_shard_once():
     assert all(j["timeout-minutes"] == 25 for name, j in jobs.items() if name != "test")
     # the test job's cap comes per shard: 25 min each, now that each timing shard holds about 10.5 min (CHI-1003)
     assert jobs["test"]["timeout-minutes"] == "${{ matrix.timeout }}"
-    assert {e["shard"]: e["timeout"] for e in matrix} == {**{f"timing-{k}": 25 for k in range(1, 6)},
-                                                          "rest-1": 25, "rest-2": 25, "rest-3": 25}
+    assert {e["shard"]: e["timeout"] for e in matrix} == {
+        **{f"timing-{k}": 25 for k in range(1, 6)},
+        "rest-1": 25,
+        "rest-2": 25,
+        "rest-3": 25,
+    }
 
 
 def _workflow():
     import yaml
+
     return yaml.safe_load((TESTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
 
 
@@ -211,7 +233,8 @@ def test_timing_tests_run_in_five_shards():
     per job (C13: three held 10 to 12 min of tests each)."""
     matrix = _workflow()["jobs"]["test"]["strategy"]["matrix"]["include"]
     assert sorted(e["shard"] for e in matrix if e["args"].startswith('-m "timing and not slow" ')) == [
-        f"timing-{k}" for k in range(1, 6)]
+        f"timing-{k}" for k in range(1, 6)
+    ]
     assert all(e["args"].endswith(f"--shard {e['shard'][-1]}/5") for e in matrix if e["shard"].startswith("timing"))
 
 
@@ -227,12 +250,19 @@ def test_every_timing_job_prints_its_runner_and_keeps_its_exit_code():
     assert "RPLAT_TIMING_CALIBRATION=" in cal["run"] and "RPLAT_PERF_LOG=" in cal["run"]
     assert names.index("Runner calibration") < names.index("Tests")
     run = steps[names.index("Tests")]["run"]
-    assert "set +e" in run and 'echo "$code $GITHUB_RUN_ATTEMPT" > exit-${{ matrix.shard }}.txt' in run and run.rstrip().endswith(
-        'exit "$code"')
+    assert (
+        "set +e" in run
+        and 'echo "$code $GITHUB_RUN_ATTEMPT" > exit-${{ matrix.shard }}.txt' in run
+        and run.rstrip().endswith('exit "$code"')
+    )
     assert steps[-1]["with"]["overwrite"] is True  # a rerun of failed jobs replaces the earlier attempt's results
     up = steps[-1]["with"]["path"].splitlines()
-    assert up == ["junit-${{ matrix.shard }}.xml", "exit-${{ matrix.shard }}.txt",
-                  "calibration-${{ matrix.shard }}.json", "perf-${{ matrix.shard }}.log"]
+    assert up == [
+        "junit-${{ matrix.shard }}.xml",
+        "exit-${{ matrix.shard }}.txt",
+        "calibration-${{ matrix.shard }}.json",
+        "perf-${{ matrix.shard }}.log",
+    ]
 
 
 def test_the_fresh_runner_retry_job_names_every_shard_and_ci_accepts_it_only_after_a_shard_failed():
@@ -286,13 +316,36 @@ def test_pinned_tests_all_go_to_the_first_shard_and_the_rest_fill_around_them():
 
 def test_every_loop_and_stop_budget_test_lands_in_timing_1():
     """One runner's class decides every budget test (CHI-1021): collected for real, with the real marks."""
-    mods = ["tests/station/test_agent_perf.py", "tests/rescue/test_takeover_perf.py", "tests/rescue/test_monitor_perf.py",
-            "tests/station/test_collect_perf.py", "tests/station/test_station_jitter_perf.py", "tests/store/test_quota.py"]
+    mods = [
+        "tests/station/test_agent_perf.py",
+        "tests/rescue/test_takeover_perf.py",
+        "tests/rescue/test_monitor_perf.py",
+        "tests/station/test_collect_perf.py",
+        "tests/station/test_station_jitter_perf.py",
+        "tests/store/test_quota.py",
+    ]
     got = {}
     for k in (1, 2, 3):
-        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
-                            "timing", "--shard", f"{k}/3", *mods], cwd=TESTS.parent, capture_output=True, text=True,
-                           timeout=300)
+        r = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-m",
+                "timing",
+                "--shard",
+                f"{k}/3",
+                *mods,
+            ],
+            cwd=TESTS.parent,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
         got[k] = [ln for ln in r.stdout.splitlines() if "::" in ln]
     budget = [n for k in got for n in got[k] if "quota" not in n]
     assert len(budget) == 6 and set(budget) <= set(got[1]), got
@@ -320,8 +373,9 @@ def test_the_rest_runs_in_three_shards():
     # worksteal (CHI-1157 follow-up): a worker that runs out takes tests queued on a busy one. With the default
     # load mode each worker got a fixed block up front, so the C04 round tests ran one after another on one worker
     # and rest-1 reached its 25 min cap at 97% on main (66d3cd8).
-    assert all(e["args"] == f'-m "not timing and not slow" --shard {e["shard"][-1]}/3 -n auto --dist worksteal'
-               for e in rest)
+    assert all(
+        e["args"] == f'-m "not timing and not slow" --shard {e["shard"][-1]}/3 -n auto --dist worksteal' for e in rest
+    )
 
 
 def test_the_real_rest_split_is_balanced_by_module():
@@ -333,9 +387,25 @@ def test_the_real_rest_split_is_balanced_by_module():
     d = ci_shards.rest_durations(slow=False)
     got: dict[int, set[str]] = {}
     for k in range(1, n + 1):
-        r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-m",
-                            "not timing and not slow", "--shard", f"{k}/{n}"], cwd=TESTS.parent, capture_output=True,
-                           text=True, timeout=300)
+        r = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "-m",
+                "not timing and not slow",
+                "--shard",
+                f"{k}/{n}",
+            ],
+            cwd=TESTS.parent,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         got[k] = {ln.split("::", 1)[0] for ln in r.stdout.splitlines() if "::" in ln}
     every = set().union(*got.values())
@@ -355,16 +425,19 @@ def test_the_rest_durations_file_names_plain_modules_that_exist():
         assert path.is_file() and not ci_shards.is_timing_module(path), mod
 
 
-@pytest.mark.parametrize("text,match", [
-    (None, "unreadable"),
-    ("{}", "non-empty mapping"),
-    ('{"tests/a.py::t": 3}', "bad entry"),  # a node id, not a module
-    ('{"a/test_x.py": 3}', "bad entry"),  # not under tests/
-    ('{"tests/a": 3}', "bad entry"),
-    ('{"tests/a.py": 0}', "bad entry"),
-    ('{"tests/a.py": NaN}', "bad entry"),
-    ('{"tests/a.py": false}', "bad entry"),
-])
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        (None, "unreadable"),
+        ("{}", "non-empty mapping"),
+        ('{"tests/a.py::t": 3}', "bad entry"),  # a node id, not a module
+        ('{"a/test_x.py": 3}', "bad entry"),  # not under tests/
+        ('{"tests/a": 3}', "bad entry"),
+        ('{"tests/a.py": 0}', "bad entry"),
+        ('{"tests/a.py": NaN}', "bad entry"),
+        ('{"tests/a.py": false}', "bad entry"),
+    ],
+)
 def test_bad_rest_durations_are_refused(tmp_path, text, match):
     p = tmp_path / "d.json"
     if text is not None:
@@ -375,12 +448,14 @@ def test_bad_rest_durations_are_refused(tmp_path, text, match):
 
 def test_rest_durations_come_from_junit_by_module(tmp_path):
     j = tmp_path / "j.xml"
-    j.write_text('<testsuites><testsuite tests="4">'
-                 '<testcase classname="tests.e2e.test_v1" name="test_a" time="931.3"/>'
-                 '<testcase classname="tests.e2e.test_v1" name="test_b" time="32.1"/>'
-                 '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/>'
-                 '<testcase classname="tests.rules.test_ci_shards" name="test_c" time="9.9"/>'
-                 '</testsuite></testsuites>')
+    j.write_text(
+        '<testsuites><testsuite tests="4">'
+        '<testcase classname="tests.e2e.test_v1" name="test_a" time="931.3"/>'
+        '<testcase classname="tests.e2e.test_v1" name="test_b" time="32.1"/>'
+        '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/>'
+        '<testcase classname="tests.rules.test_ci_shards" name="test_c" time="9.9"/>'
+        "</testsuite></testsuites>"
+    )
     assert ci_shards.module_durations_from_junit([j]) == {"tests/e2e/test_v1.py": 963}
 
 
@@ -391,19 +466,22 @@ def test_the_durations_file_names_timing_modules_that_exist():
         assert mod.is_file() and ci_shards.is_timing_module(mod), nid
 
 
-@pytest.mark.parametrize("text,match", [
-    (None, "unreadable"),
-    ("not json", "unreadable"),
-    ("{}", "non-empty mapping"),
-    ("[]", "non-empty mapping"),
-    ('{"tests/a.py::t": -1}', "bad entry"),
-    ('{"tests/a.py::t": 0}', "bad entry"),
-    ('{"tests/a.py::t": NaN}', "bad entry"),
-    ('{"tests/a.py::t": Infinity}', "bad entry"),
-    ('{"tests/a.py::t": true}', "bad entry"),
-    ('{"tests/a.py::t": "3"}', "bad entry"),
-    ('{"tests/a.py": 3}', "bad entry"),
-])
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        (None, "unreadable"),
+        ("not json", "unreadable"),
+        ("{}", "non-empty mapping"),
+        ("[]", "non-empty mapping"),
+        ('{"tests/a.py::t": -1}', "bad entry"),
+        ('{"tests/a.py::t": 0}', "bad entry"),
+        ('{"tests/a.py::t": NaN}', "bad entry"),
+        ('{"tests/a.py::t": Infinity}', "bad entry"),
+        ('{"tests/a.py::t": true}', "bad entry"),
+        ('{"tests/a.py::t": "3"}', "bad entry"),
+        ('{"tests/a.py": 3}', "bad entry"),
+    ],
+)
 def test_bad_durations_are_refused(tmp_path, text, match):
     p = tmp_path / "d.json"
     if text is not None:
@@ -414,14 +492,17 @@ def test_bad_durations_are_refused(tmp_path, text, match):
 
 def test_durations_come_from_junit_by_node_id(tmp_path):
     j = tmp_path / "j.xml"
-    j.write_text('<testsuites><testsuite tests="3">'
-                 '<testcase classname="tests.station.test_agent_perf" name="test_the_sync_worker_adds_no_loop_lateness"'
-                 ' time="15.64"/><testcase classname="tests.station.test_collect_perf" '
-                 'name="test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]" time="6.0"/>'
-                 '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/></testsuite></testsuites>')
+    j.write_text(
+        '<testsuites><testsuite tests="3">'
+        '<testcase classname="tests.station.test_agent_perf" name="test_the_sync_worker_adds_no_loop_lateness"'
+        ' time="15.64"/><testcase classname="tests.station.test_collect_perf" '
+        'name="test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]" time="6.0"/>'
+        '<testcase classname="tests.store.test_quota" name="test_fast" time="0.2"/></testsuite></testsuites>'
+    )
     assert ci_shards.durations_from_junit([j]) == {
         "tests/station/test_agent_perf.py::test_the_sync_worker_adds_no_loop_lateness": 15.6,
-        "tests/station/test_collect_perf.py::test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]": 6.0}
+        "tests/station/test_collect_perf.py::test_loop_jitter_at_50_hz_on_sim6_with_teleop_in_the_loop[sim_leader]": 6.0,
+    }
 
 
 # ---- slow tests run nightly, not per PR (C13) ----
@@ -429,32 +510,46 @@ def test_durations_come_from_junit_by_node_id(tmp_path):
 
 def test_a_selected_collect_line_counts_what_runs(tmp_path):
     """``-m "not slow"`` makes pytest say ``N/M tests collected (K deselected)``: N is what the shards must run."""
-    write_results(tmp_path, collected="3200/3294 tests collected (94 deselected) in 16.53s", shards={"a": 3000,
-                                                                                                    "b": 200})
+    write_results(
+        tmp_path, collected="3200/3294 tests collected (94 deselected) in 16.53s", shards={"a": 3000, "b": 200}
+    )
     assert sc.check(tmp_path, 2).startswith("ok: shards ran 3200 tests")
     with pytest.raises(sc.CountRefused, match="ran 3294 tests"):
-        write_results(tmp_path / "all", collected="3200/3294 tests collected (94 deselected)",
-                      shards={"a": 3094, "b": 200})
+        write_results(
+            tmp_path / "all", collected="3200/3294 tests collected (94 deselected)", shards={"a": 3094, "b": 200}
+        )
         sc.check(tmp_path / "all", 2)
 
 
-@pytest.mark.parametrize("nodeid,fixtures,want", [
-    ("tests/e2e/test_v1.py::test_x", (), True),
-    ("tests/e2e/test_v1.py::test_x[a-1]", (), True),
-    ("tests/e2e/test_v10.py::test_x", (), False),
-    ("tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert", (), True),
-    ("tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert_too", (), False),
-    ("tests/e2e/test_v0.py::test_y", ("tmp_path", "demo"), True),
-    ("tests/e2e/test_v0.py::test_y", ("tmp_path",), False),
-    ("tests/e2e/test_v2.py::test_y", ("demo",), False),
-])
+@pytest.mark.parametrize(
+    "nodeid,fixtures,want",
+    [
+        ("tests/e2e/test_v1.py::test_x", (), True),
+        ("tests/e2e/test_v1.py::test_x[a-1]", (), True),
+        ("tests/e2e/test_v10.py::test_x", (), False),
+        ("tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert", (), True),
+        (
+            "tests/station/test_collect_cli.py::test_live_collect_twenty_episodes_with_the_scripted_expert_too",
+            (),
+            False,
+        ),
+        ("tests/e2e/test_v0.py::test_y", ("tmp_path", "demo"), True),
+        ("tests/e2e/test_v0.py::test_y", ("tmp_path",), False),
+        ("tests/e2e/test_v2.py::test_y", ("demo",), False),
+    ],
+)
 def test_is_slow(nodeid, fixtures, want):
     assert ci_shards.is_slow(nodeid, fixtures) is want
 
 
 def _collect(*args: str) -> list[str]:
-    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
-                       cwd=TESTS.parent, capture_output=True, text=True, timeout=300)
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args],
+        cwd=TESTS.parent,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
     return [ln.strip() for ln in r.stdout.splitlines() if "::" in ln]
 
@@ -477,8 +572,10 @@ def test_the_pr_suite_counts_and_runs_only_tests_not_slow():
     jobs = _workflow()["jobs"]
     count = next(s["run"] for s in jobs["lint"]["steps"] if s.get("name") == "Count every collected test")
     assert count == 'uv run pytest --collect-only -q -m "not slow" | tail -n 1 | tee collected.txt'
-    assert all(e["args"].startswith(('-m "timing and not slow" ', '-m "not timing and not slow" '))
-               for e in jobs["test"]["strategy"]["matrix"]["include"])
+    assert all(
+        e["args"].startswith(('-m "timing and not slow" ', '-m "not timing and not slow" '))
+        for e in jobs["test"]["strategy"]["matrix"]["include"]
+    )
 
 
 def test_the_nightly_workflow_runs_every_slow_test_and_checks_the_count():
@@ -489,31 +586,64 @@ def test_the_nightly_workflow_runs_every_slow_test_and_checks_the_count():
     assert on["schedule"] and "workflow_dispatch" in on
     # every change to code, tests, recipes, dependencies or workflows (round 1 of C13: a narrower list let changes
     # to the MCAP writer, the slow tests' own files and most of src merge without the slow tests)
-    assert on["pull_request"] == {"paths": ["src/**", "tests/**", "recipes/**", "pyproject.toml", "uv.lock",
-                                            ".python-version", ".github/workflows/**"]}
+    assert on["pull_request"] == {
+        "paths": [
+            "src/**",
+            "tests/**",
+            "recipes/**",
+            "pyproject.toml",
+            "uv.lock",
+            ".python-version",
+            ".github/workflows/**",
+        ]
+    }
     matrix = wf["jobs"]["slow"]["strategy"]["matrix"]["include"]
     assert [(e["shard"], e["args"]) for e in matrix] == [
-        ("timing-1", '-m "timing and slow" --shard 1/2'), ("timing-2", '-m "timing and slow" --shard 2/2'),
+        ("timing-1", '-m "timing and slow" --shard 1/2'),
+        ("timing-2", '-m "timing and slow" --shard 2/2'),
         ("rest-1", '-m "not timing and slow" --shard 1/2 -n auto --dist worksteal'),
-        ("rest-2", '-m "not timing and slow" --shard 2/2 -n auto --dist worksteal')]
+        ("rest-2", '-m "not timing and slow" --shard 2/2 -n auto --dist worksteal'),
+    ]
     gate = wf["jobs"]["slow-all"]
     assert gate["needs"] == ["slow"] and gate["if"] == "${{ always() }}"
     run = gate["steps"][-1]["run"]
     assert 'test "${{ needs.slow.result }}" = success' in run
-    assert 'uv run pytest --collect-only -q -m slow | tail -n 1' in run
+    assert "uv run pytest --collect-only -q -m slow | tail -n 1" in run
     assert run.rstrip().endswith(f"python3 tests/rules/shard_count.py results {len(matrix)}")
 
 
-@pytest.mark.parametrize("path", [
-    "src/rplat/adapters/mcap_io.py", "src/rplat/adapters/robot/so101.py", "src/rplat/data/revision.py",
-    "src/rplat/eval/compare.py", "src/rplat/store/sync.py", "src/rplat/twin/fidelity.py", "src/rplat/cli/twin.py",
-    "src/rplat/cli/round.py", "src/rplat/cli/accept.py", "src/rplat/api/routes/rescue.py", "src/rplat/assets/x.xml",
-    "src/rplat/schema/__init__.py", "src/rplat/slots/x.py", "src/rplat/platform.py", "src/rplat/config.py",
-    "recipes/distill.yaml", "pyproject.toml", "uv.lock", "tests/station/test_collect_review_round4.py",
-    "tests/station/test_collect_review_round5.py", "tests/station/test_collect_cli.py",
-    "tests/improve/test_c04_round.py", "tests/web/test_rescue_live.py", "tests/web/web_kit.py", "tests/conftest.py",
-    "tests/perf_retry.py", ".github/workflows/ci.yml",
-])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/rplat/adapters/mcap_io.py",
+        "src/rplat/adapters/robot/so101.py",
+        "src/rplat/data/revision.py",
+        "src/rplat/eval/compare.py",
+        "src/rplat/store/sync.py",
+        "src/rplat/twin/fidelity.py",
+        "src/rplat/cli/twin.py",
+        "src/rplat/cli/round.py",
+        "src/rplat/cli/accept.py",
+        "src/rplat/api/routes/rescue.py",
+        "src/rplat/assets/x.xml",
+        "src/rplat/schema/__init__.py",
+        "src/rplat/slots/x.py",
+        "src/rplat/platform.py",
+        "src/rplat/config.py",
+        "recipes/distill.yaml",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/station/test_collect_review_round4.py",
+        "tests/station/test_collect_review_round5.py",
+        "tests/station/test_collect_cli.py",
+        "tests/improve/test_c04_round.py",
+        "tests/web/test_rescue_live.py",
+        "tests/web/web_kit.py",
+        "tests/conftest.py",
+        "tests/perf_retry.py",
+        ".github/workflows/ci.yml",
+    ],
+)
 def test_a_change_the_slow_tests_guard_runs_them_on_the_pr(path):
     """Every path round 1 of C13 found missing from the nightly trigger now runs it."""
     import fnmatch
@@ -587,12 +717,24 @@ def _repo_with(tmp_path, monkeypatch, *paths):
     return base, _git(repo, "rev-parse", "HEAD")
 
 
-@pytest.mark.parametrize("path", ["src/rplat/station/loop.py", "src/rplat/safety/system0.py",
-                                  "src/rplat/stop_signals.py", "src/rplat/data/session.py",
-                                  "src/rplat/adapters/mcap_io.py", "pyproject.toml", "uv.lock",
-                                  "tests/station/test_collect_review_round4.py",
-                                  "tests/station/test_collect_review_round5.py", "tests/station/collect_kit.py",
-                                  "tests/conftest.py", "tests/sweep_scope.py", ".github/workflows/ci.yml"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/rplat/station/loop.py",
+        "src/rplat/safety/system0.py",
+        "src/rplat/stop_signals.py",
+        "src/rplat/data/session.py",
+        "src/rplat/adapters/mcap_io.py",
+        "pyproject.toml",
+        "uv.lock",
+        "tests/station/test_collect_review_round4.py",
+        "tests/station/test_collect_review_round5.py",
+        "tests/station/collect_kit.py",
+        "tests/conftest.py",
+        "tests/sweep_scope.py",
+        ".github/workflows/ci.yml",
+    ],
+)
 def test_a_change_to_what_the_sweeps_guard_runs_them(tmp_path, monkeypatch, path):
     import sweep_scope
 
@@ -601,8 +743,17 @@ def test_a_change_to_what_the_sweeps_guard_runs_them(tmp_path, monkeypatch, path
     assert run is True and path in why
 
 
-@pytest.mark.parametrize("path", ["docs/status.md", "src/rplat/fleet/rollout.py", "src/rplat/data/sessions.py",
-                                  "src/rplat/stationery.py", "tests/station2/x.py", "tests/faults/fault_table.py"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/status.md",
+        "src/rplat/fleet/rollout.py",
+        "src/rplat/data/sessions.py",
+        "src/rplat/stationery.py",
+        "tests/station2/x.py",
+        "tests/faults/fault_table.py",
+    ],
+)
 def test_a_change_outside_what_the_sweeps_guard_skips_them(tmp_path, monkeypatch, path):
     import sweep_scope
 
@@ -640,11 +791,14 @@ def _repo_moving(tmp_path, monkeypatch, src, dst, *, copy=False, config=()):
 
 
 @pytest.mark.parametrize("config", [(), ("diff.renames=true",), ("diff.renames=copies",)])
-@pytest.mark.parametrize("src,dst", [
-    ("src/rplat/station/loop.py", "docs/loop.py"),  # out of what they guard (round 2: run=false before)
-    ("docs/loop.py", "src/rplat/station/loop2.py"),  # into it
-    ("src/rplat/data/index.py", "src/rplat/data/index_old.py"),  # out, by a file name only
-])
+@pytest.mark.parametrize(
+    "src,dst",
+    [
+        ("src/rplat/station/loop.py", "docs/loop.py"),  # out of what they guard (round 2: run=false before)
+        ("docs/loop.py", "src/rplat/station/loop2.py"),  # into it
+        ("src/rplat/data/index.py", "src/rplat/data/index_old.py"),  # out, by a file name only
+    ],
+)
 def test_a_rename_counts_both_its_paths(tmp_path, monkeypatch, src, dst, config):
     import sweep_scope
 
@@ -660,11 +814,13 @@ def test_a_copy_into_what_the_sweeps_guard_runs_them_and_a_copy_out_of_it_does_n
     watched."""
     import sweep_scope
 
-    base, head = _repo_moving(tmp_path / "in", monkeypatch, "docs/loop.py", "src/rplat/station/loop2.py",
-                              copy=True, config=config)
+    base, head = _repo_moving(
+        tmp_path / "in", monkeypatch, "docs/loop.py", "src/rplat/station/loop2.py", copy=True, config=config
+    )
     assert sweep_scope.decide(base, head)[0] is True
-    base, head = _repo_moving(tmp_path / "out", monkeypatch, "src/rplat/station/loop.py", "docs/loop.py",
-                              copy=True, config=config)
+    base, head = _repo_moving(
+        tmp_path / "out", monkeypatch, "src/rplat/station/loop.py", "docs/loop.py", copy=True, config=config
+    )
     assert sweep_scope.changed(base, head) == ["docs/loop.py"]
     assert sweep_scope.decide(base, head)[0] is False
 
@@ -679,8 +835,17 @@ def test_a_watched_path_git_would_quote_is_seen(tmp_path, monkeypatch):
     assert sweep_scope.decide(base, head)[0] is True
 
 
-@pytest.mark.parametrize("path", ["src/rplat/data/index.py", "src/rplat/data/msgs.py", "src/rplat/data/cdr.py",
-                                  "src/rplat/adapters/teleop/_path.py", "tests/perf_retry.py", ".python-version"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/rplat/data/index.py",
+        "src/rplat/data/msgs.py",
+        "src/rplat/data/cdr.py",
+        "src/rplat/adapters/teleop/_path.py",
+        "tests/perf_retry.py",
+        ".python-version",
+    ],
+)
 def test_what_round_2_added_to_the_watch_runs_the_sweeps(tmp_path, monkeypatch, path):
     """The indexer decides what the Ctrl-C sweep checks (``Index.rows`` after ``index_pending``); msgs and cdr
     encode every record the session writer appends and decode what the sweep reads back; ``_path`` is the sim

@@ -1,4 +1,5 @@
 """Shared A10 fixtures (``a10_kit``): one small trained checkpoint per test session, copied for each test."""
+
 import sys
 from pathlib import Path
 

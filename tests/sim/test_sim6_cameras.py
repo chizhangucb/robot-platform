@@ -1,4 +1,5 @@
 """Cameras and sensors on sim6: the ball is in view, both renderers agree on where, bindings and references work."""
+
 import io
 
 import numpy as np
@@ -86,6 +87,7 @@ def test_the_flat_renderer_refuses_other_robots():
 
 # ---------------------------------------------------------------- sensors
 
+
 def test_sensors_deliver_three_cameras_and_the_joint_state(cell):
     s = slots.create("sensors", "sim", robot=cell)
     s.open()
@@ -93,12 +95,16 @@ def test_sensors_deliver_three_cameras_and_the_joint_state(cell):
     s.close()
     assert set(got) == {"cam_overhead", "cam_front", "cam_wrist", "follower/joint_states"}
     assert np.allclose(got["follower/joint_states"].data, HOME)
-    assert {m.serial for m in s.modalities() if m.kind == "image"} == {f"sim6-cam-{c}" for c in ("overhead", "front", "wrist")}
+    assert {m.serial for m in s.modalities() if m.kind == "image"} == {
+        f"sim6-cam-{c}" for c in ("overhead", "front", "wrist")
+    }
 
 
 def test_a_swapped_binding_reads_the_other_camera_under_each_role(cell):
     plain = slots.create("sensors", "sim", robot=cell)
-    swapped = slots.create("sensors", "sim", robot=cell, cameras={"overhead": "front", "front": "overhead", "wrist": "wrist"})
+    swapped = slots.create(
+        "sensors", "sim", robot=cell, cameras={"overhead": "front", "front": "overhead", "wrist": "wrist"}
+    )
     for s in (plain, swapped):
         s.open()
     a, b = plain.read(), swapped.read()

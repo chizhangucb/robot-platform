@@ -1,5 +1,6 @@
 """B07: a station syncs what it records to the shared server. Network cuts lose nothing, a replayed sync makes no
 duplicates, and the server's storage cap holds for every byte sent."""
+
 import os
 import sqlite3
 
@@ -251,12 +252,21 @@ def test_a_write_once_record_that_differs_on_the_server_is_refused(tmp_path):
 def test_a_session_retention_deleted_on_the_server_is_not_sent_back(tmp_path):
     rig = Rig(tmp_path)
     r = rig.run(episodes=2)
-    rig.server.meta.put(Event(workspace_id=WS, type="raw_session_deleted", session_id=r.session_id,
-                              data={"keys": [f"sessions/{r.session_id}.mcap"]}))
+    rig.server.meta.put(
+        Event(
+            workspace_id=WS,
+            type="raw_session_deleted",
+            session_id=r.session_id,
+            data={"keys": [f"sessions/{r.session_id}.mcap"]},
+        )
+    )
     rep = rig.syncer.drain(0)
     assert rep.exit_code == 4
-    for item in (f"blob:sessions/{r.session_id}.mcap", f"rec:session:{r.session_id}",
-                 *(f"rec:episode:{e.episode_id}" for e in r.episodes)):
+    for item in (
+        f"blob:sessions/{r.session_id}.mcap",
+        f"rec:session:{r.session_id}",
+        *(f"rec:episode:{e.episode_id}" for e in r.episodes),
+    ):
         state, reason = why(rig, item)
         assert state == REFUSED and "retention" in reason, (item, reason)
     assert rig.server.meta.try_get(Session, r.session_id) is None
@@ -460,8 +470,9 @@ def _fence_lands_after_the_check(rig, session_id, method):
     def then_fence(key, *a):
         if armed["on"] and key == f"sessions/{session_id}.mcap":
             armed["on"] = False
-            rig.server.meta.put(Event(workspace_id=WS, type="raw_session_deleted", session_id=session_id,
-                                      data={"keys": [key]}))
+            rig.server.meta.put(
+                Event(workspace_id=WS, type="raw_session_deleted", session_id=session_id, data={"keys": [key]})
+            )
         return real(key, *a)
 
     setattr(rig.server.blob._inner, method, then_fence)

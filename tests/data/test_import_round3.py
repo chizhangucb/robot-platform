@@ -11,6 +11,7 @@ Found by the Grok self-check pass on 6a768fb:
 3. A rebuild of another folder unlists a published import; the index must not vouch for it afterwards.
 4. A quarantine already done is reported even when a later step of the same sweep fails.
 5. A quarantine keeps a half written journal (``.json.tmp``) too: it may be the committed mark."""
+
 import errno
 import os
 import select
@@ -64,8 +65,7 @@ def killed_before_switch(raw: Path):
 # ---------------------------------------------------------------- 1a
 
 
-def test_a_committed_import_whose_journal_lags_is_quarantined_not_deleted_when_the_index_is_lost(tmp_path,
-                                                                                                    monkeypatch):
+def test_a_committed_import_whose_journal_lags_is_quarantined_not_deleted_when_the_index_is_lost(tmp_path, monkeypatch):
     raw = tmp_path / "raw"
     written, report = lagging(raw, Index(tmp_path / "index"), monkeypatch)
     assert any("marking its journal committed failed" in x for x in report)

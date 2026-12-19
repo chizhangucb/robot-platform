@@ -3,6 +3,7 @@
 The slot conformance tests (tests/conformance) run lerobot_act and lerobot_diffusion too. These add what a user of
 the trainer sees: an artifact the policy loads, trained on the training dataset directory with its norm, rows that
 never leave the expert's action range, cameras that are read, and no artifact left behind by a failed run."""
+
 import importlib.util
 import json
 import subprocess
@@ -19,8 +20,10 @@ from rplat.adapters.trainer import lerobot as lt
 from rplat.slots import PolicyInput, Unsupported
 
 # a mark, not a module-level skip: every test is still collected, so CI's shard count matches collection
-pytestmark = pytest.mark.skipif(not all(importlib.util.find_spec(m) for m in ("lerobot", "torch")),
-                                reason="needs the lerobot extra: uv sync --extra lerobot")
+pytestmark = pytest.mark.skipif(
+    not all(importlib.util.find_spec(m) for m in ("lerobot", "torch")),
+    reason="needs the lerobot extra: uv sync --extra lerobot",
+)
 
 JOINTS = ["a", "b", "c"]
 
@@ -29,15 +32,34 @@ def _dataset(tmp_path, *, action_range=1.0):
     k = np.arange(30, dtype=np.float64)
     state = np.stack([0.02 * k, -0.01 * k, 0.03 * k], axis=1)
     state = np.concatenate([state, state + 0.05])
-    info = {"format": bc.DATASET_FORMAT, "version": bc.DATASET_VERSION, "revision_id": "ds_test",
-            "revision_digest": "d" * 64,
-            "norm": {"stats_id": "ns_test", "stats_digest": "e" * 64, "state_mean": [0.3, -0.15, 0.45],
-                     "state_std": [0.2, 0.1, 0.3], "action_std": [0.05, 0.05, 0.05],
-                     "action_min": [-action_range] * 3, "action_max": [action_range] * 3},
-            "arm": "follower", "joints": JOINTS, "units": "rad", "rate_hz": 30.0, "episodes": ["e0", "e1"],
-            "frames": 60}
-    arrays = {"state": state, "action": state + 0.02, "episode": np.repeat(np.arange(2), 30).astype(np.int64),
-              "step": np.concatenate([np.arange(30), np.arange(30)]).astype(np.int64), "weight": np.ones(60)}
+    info = {
+        "format": bc.DATASET_FORMAT,
+        "version": bc.DATASET_VERSION,
+        "revision_id": "ds_test",
+        "revision_digest": "d" * 64,
+        "norm": {
+            "stats_id": "ns_test",
+            "stats_digest": "e" * 64,
+            "state_mean": [0.3, -0.15, 0.45],
+            "state_std": [0.2, 0.1, 0.3],
+            "action_std": [0.05, 0.05, 0.05],
+            "action_min": [-action_range] * 3,
+            "action_max": [action_range] * 3,
+        },
+        "arm": "follower",
+        "joints": JOINTS,
+        "units": "rad",
+        "rate_hz": 30.0,
+        "episodes": ["e0", "e1"],
+        "frames": 60,
+    }
+    arrays = {
+        "state": state,
+        "action": state + 0.02,
+        "episode": np.repeat(np.arange(2), 30).astype(np.int64),
+        "step": np.concatenate([np.arange(30), np.arange(30)]).astype(np.int64),
+        "weight": np.ones(60),
+    }
     d = tmp_path / "data"
     bc.write_dataset(d, info, arrays)
     return d
@@ -59,8 +81,9 @@ def trained(tmp_path_factory):
     data = _dataset(tmp)
     out = {}
     for kind in ("act", "diffusion"):
-        r = slots.create("trainer", "lerobot").train({"policy": kind, "steps": 25, "batch_size": 16}, str(data),
-                                                     str(tmp / kind))
+        r = slots.create("trainer", "lerobot").train(
+            {"policy": kind, "steps": 25, "batch_size": 16}, str(data), str(tmp / kind)
+        )
         out[f"lerobot_{kind}"] = r
     return data, out
 
@@ -131,8 +154,9 @@ def test_a_dataset_whose_bytes_changed_is_refused(tmp_path):
 def test_finetune_is_not_offered(trained, tmp_path):
     data, results = trained
     with pytest.raises(Unsupported):
-        slots.create("trainer", "lerobot").train({"steps": 1}, str(data), str(tmp_path / "x"),
-                                                 base_artifact=results["lerobot_act"].artifact_path)
+        slots.create("trainer", "lerobot").train(
+            {"steps": 1}, str(data), str(tmp_path / "x"), base_artifact=results["lerobot_act"].artifact_path
+        )
 
 
 def test_the_job_entry_writes_result_json_or_fails_with_no_artifact(tmp_path):
@@ -140,13 +164,21 @@ def test_the_job_entry_writes_result_json_or_fails_with_no_artifact(tmp_path):
     good, bad = tmp_path / "good.json", tmp_path / "bad.json"
     good.write_text(json.dumps({"policy": "diffusion", "steps": 2}))
     bad.write_text(json.dumps({"policy": "smolvla"}))
-    ok = subprocess.run([sys.executable, "-c", lt.JOB_CODE, "--recipe", str(good), "--data", str(data), "--out",
-                         str(tmp_path / "ok")], capture_output=True, text=True, timeout=600)
+    ok = subprocess.run(
+        [sys.executable, "-c", lt.JOB_CODE, "--recipe", str(good), "--data", str(data), "--out", str(tmp_path / "ok")],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
     assert ok.returncode == 0, ok.stderr
     body = json.loads((tmp_path / "ok" / lt.RESULT_NAME).read_text())
     assert body["artifact"] == lt.ARTIFACT_NAME and (tmp_path / "ok" / lt.ARTIFACT_NAME).exists()
-    no = subprocess.run([sys.executable, "-c", lt.JOB_CODE, "--recipe", str(bad), "--data", str(data), "--out",
-                         str(tmp_path / "no")], capture_output=True, text=True, timeout=600)
+    no = subprocess.run(
+        [sys.executable, "-c", lt.JOB_CODE, "--recipe", str(bad), "--data", str(data), "--out", str(tmp_path / "no")],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
     assert no.returncode == 1 and "smolvla" in no.stderr and not (tmp_path / "no").exists()
 
 
@@ -194,9 +226,18 @@ def test_untrained_default_reports_no_artifact():
 
 
 def _diffusion():
-    p = slots.create("policy", "lerobot_diffusion", joints=JOINTS,
-                     model={"horizon": 8, "n_action_steps": 4, "down_dims": [32, 32], "num_train_timesteps": 8,
-                            "num_inference_steps": 2})
+    p = slots.create(
+        "policy",
+        "lerobot_diffusion",
+        joints=JOINTS,
+        model={
+            "horizon": 8,
+            "n_action_steps": 4,
+            "down_dims": [32, 32],
+            "num_train_timesteps": 8,
+            "num_inference_steps": 2,
+        },
+    )
     p.load(None)
     return p
 
@@ -205,8 +246,11 @@ def test_diffusion_leaves_padded_steps_out_of_the_loss():
     import torch
 
     p = _diffusion()
-    batch = {"observation.state": torch.zeros(2, 2, 3), "observation.environment_state": torch.zeros(2, 2, 3),
-             "action": torch.ones(2, 8, 3)}
+    batch = {
+        "observation.state": torch.zeros(2, 2, 3),
+        "observation.environment_state": torch.zeros(2, 2, 3),
+        "action": torch.ones(2, 8, 3),
+    }
     p.model.train()
     torch.manual_seed(0)
     kept = float(p.model.forward({**batch, "action_is_pad": torch.zeros(2, 8, dtype=torch.bool)})[0])
@@ -220,7 +264,8 @@ def test_diffusion_does_not_clamp_offsets_to_one_action_std(monkeypatch):
 
     p = _diffusion()
     monkeypatch.setattr(p.model.diffusion.unet, "forward", lambda x, *a, **k: torch.full_like(x, 5.0))
-    out = p.model.diffusion.generate_actions({"observation.state": torch.zeros(1, 2, 3),
-                                              "observation.environment_state": torch.zeros(1, 2, 3)},
-                                             noise=torch.zeros(1, 8, 3))
+    out = p.model.diffusion.generate_actions(
+        {"observation.state": torch.zeros(1, 2, 3), "observation.environment_state": torch.zeros(1, 2, 3)},
+        noise=torch.zeros(1, 8, 3),
+    )
     assert float(out.abs().max()) > 1.0

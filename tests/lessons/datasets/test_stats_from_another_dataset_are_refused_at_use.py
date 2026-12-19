@@ -1,5 +1,6 @@
 """Lesson: normalizing with the mean and spread of a different dataset shifts every input silently. Stats name
 their revision and episodes, and are checked against them each time they are used."""
+
 import pytest
 
 from rplat.data.revision import add_episodes

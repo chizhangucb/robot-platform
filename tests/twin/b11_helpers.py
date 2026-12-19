@@ -1,4 +1,5 @@
 """What the B11 tests share: one sim capture per session, a home with a scene, a fake cloud, and a pipeline run."""
+
 from __future__ import annotations
 
 import math
@@ -30,9 +31,18 @@ def twin(tmp_path: Path) -> tuple[Any, Scene, Path, Path]:
 
 
 def run(p: Any, scene: Scene, d: Path, scene_path: Path, capture: Path, fc: Any, **kw: Any) -> sp.SplatRun:
-    args = dict(scene=scene, twin_dir=d, scene_path=scene_path, capture_dir=capture, target="gpu", workspace_id=WS,
-                member_id=MEM, policy=kw.pop("policy", policy()), adapter=fc,
-                run_kwargs=dict(poll_s=0.01, mirror_every_s=0.05, teardown_s=1.0))
+    args = dict(
+        scene=scene,
+        twin_dir=d,
+        scene_path=scene_path,
+        capture_dir=capture,
+        target="gpu",
+        workspace_id=WS,
+        member_id=MEM,
+        policy=kw.pop("policy", policy()),
+        adapter=fc,
+        run_kwargs=dict(poll_s=0.01, mirror_every_s=0.05, teardown_s=1.0),
+    )
     args.update(kw)
     return sp.run_pipeline(p, **args)
 

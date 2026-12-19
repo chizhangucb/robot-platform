@@ -1,5 +1,6 @@
 """The round 3 review's findings, each as a test: a recovered copy checked by its own bytes, a view that reads
 only the bytes it checked, fresh stats for a recovered session, and another task's held-out session."""
+
 import math
 import os
 
@@ -51,8 +52,10 @@ def rewrite_actions(src, dst, value=99.0):
     fw = FileWriter(dst, profile="rplat")
     for name, data in raw.metadata:
         fw.metadata(name, data)
-    chans = {cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding,
-                             c.metadata) for cid, c in raw.channels.items()}
+    chans = {
+        cid: fw.channel(c.topic, c.schema_name, c.schema_encoding, c.schema_data, c.message_encoding, c.metadata)
+        for cid, c in raw.channels.items()
+    }
     by_topic = {c.topic: cid for cid, c in raw.channels.items()}
     for m in raw.iter_messages():
         data = m.data
@@ -283,5 +286,13 @@ def test_a_nan_mix_weight_is_refused(tmp_path):
     w = World(tmp_path)
     ids = w.add([EpSpec()])
     with pytest.raises(ValidationError, match="finite number"):
-        new_revision(w.ds, revision_id=new_id("ds"), workspace_id=w.ws, name="bad", task_id=w.task,
-                     task_version=None, episode_ids=ids, mix={"sim": math.nan})
+        new_revision(
+            w.ds,
+            revision_id=new_id("ds"),
+            workspace_id=w.ws,
+            name="bad",
+            task_id=w.task,
+            task_version=None,
+            episode_ids=ids,
+            mix={"sim": math.nan},
+        )

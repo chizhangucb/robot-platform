@@ -1,4 +1,5 @@
 """Shared by the deploy tests: deploy/compose.yaml read as data, its embedded scripts, and fresh secrets."""
+
 from __future__ import annotations
 
 import secrets
@@ -25,8 +26,12 @@ def script(name: str) -> str:
 
 def fresh_secrets() -> dict[str, str]:
     """Secrets the way deploy/README.md makes them (openssl rand -hex), by file name."""
-    return {"postgres_password": secrets.token_hex(24), "garage_rpc_secret": secrets.token_hex(32),
-            "s3_access_key_id": "GK" + secrets.token_hex(12), "s3_secret_access_key": secrets.token_hex(32)}
+    return {
+        "postgres_password": secrets.token_hex(24),
+        "garage_rpc_secret": secrets.token_hex(32),
+        "s3_access_key_id": "GK" + secrets.token_hex(12),
+        "s3_secret_access_key": secrets.token_hex(32),
+    }
 
 
 def write_secrets(folder: Path, values: dict[str, str]) -> Path:

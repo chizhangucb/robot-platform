@@ -5,6 +5,7 @@ before it reads, recovers, sweeps or switches anything. A file that holds anothe
 unsealed listed file never recovered, or a file that cannot be read refuses (exit 2), changes nothing and names the
 session. A listed file is recovered or indexed again only with --recover-unsealed, and a listed session is dropped only
 with --unlist-missing. Each test here fails on 097b6bc."""
+
 from __future__ import annotations
 
 import os
@@ -137,4 +138,3 @@ def test_a_listed_session_left_out_for_any_reason_is_refused(home, monkeypatch):
     assert code == 2 and sid in out and "injected: left out" in out, out
     assert state(home) == before
     assert [s.id for s in Index(home / "index").sessions()] == [sid]
-

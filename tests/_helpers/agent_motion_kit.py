@@ -2,6 +2,7 @@
 
 Import the fixtures into a directory's ``conftest.py``; the helpers are plain functions.
 """
+
 from __future__ import annotations
 
 import json
@@ -19,9 +20,17 @@ NO_AGENT = {}  # a review's environment: no agent key in it
 def source(start, *, waypoints=None, **over) -> bytes:
     """A motion an agent would write: out along shoulder_pan by 0.1 rad and back to the start pose."""
     out = [round(start[0] + 0.1, 6), *start[1:]]
-    doc = {"format": "rplat.agent_motion", "version": 1, "station": "sim6", "arm": "follower",
-           "joints": list(JOINTS), "units": "rad", "speed": 0.5,
-           "waypoints": waypoints if waypoints is not None else [out, list(start)], "note": "pan out and back"}
+    doc = {
+        "format": "rplat.agent_motion",
+        "version": 1,
+        "station": "sim6",
+        "arm": "follower",
+        "joints": list(JOINTS),
+        "units": "rad",
+        "speed": 0.5,
+        "waypoints": waypoints if waypoints is not None else [out, list(start)],
+        "note": "pan out and back",
+    }
     doc.update(over)
     return json.dumps(doc).encode()
 
@@ -103,8 +112,16 @@ def submit(platform, wiring, agent_key, enrolled):
     from rplat.agent import motion as M
 
     def go(data=None, **kw):
-        r = M.submit(platform, wiring, data if data is not None else source(enrolled.start), key=agent_key,
-                     workspace_id=WS, allow_fakes=True, episode_s=EPISODE_S, **kw)
+        r = M.submit(
+            platform,
+            wiring,
+            data if data is not None else source(enrolled.start),
+            key=agent_key,
+            workspace_id=WS,
+            allow_fakes=True,
+            episode_s=EPISODE_S,
+            **kw,
+        )
         return r["sha256"]
 
     return go
@@ -177,8 +194,18 @@ def reenrol(platform, wiring, watchdog_s=0.4):
     station = snap.ensure_station(platform.meta, "sim6", WS)
     files = cal.CalibrationFile(folder(platform) / "calibration", station.id, WS)
     with SimStation(replace(wiring.nominal(), safety={**wiring.safety, "watchdog_s": watchdog_s}), True) as live:
-        snap.enroll(platform.meta, platform.blob, station, live.found(), live.sensors, files, device(platform),
-                    wiring.control_hz, replace=True, safety_profile=live.safety_profile())
+        snap.enroll(
+            platform.meta,
+            platform.blob,
+            station,
+            live.found(),
+            live.sensors,
+            files,
+            device(platform),
+            wiring.control_hz,
+            replace=True,
+            safety_profile=live.safety_profile(),
+        )
     return snap.current_snapshot(platform.meta, station)
 
 
@@ -195,8 +222,18 @@ def recalibrate(platform, wiring, offset=0.01, enrol=True):
     if enrol:
         files = cal.CalibrationFile(folder(platform) / "calibration", station.id, WS)
         with SimStation(wiring.nominal(), True) as live:
-            snap.enroll(platform.meta, platform.blob, station, live.found(), live.sensors, files, dev,
-                        wiring.control_hz, replace=True, safety_profile=live.safety_profile())
+            snap.enroll(
+                platform.meta,
+                platform.blob,
+                station,
+                live.found(),
+                live.sensors,
+                files,
+                dev,
+                wiring.control_hz,
+                replace=True,
+                safety_profile=live.safety_profile(),
+            )
     return snap.current_snapshot(platform.meta, station)
 
 
@@ -207,8 +244,15 @@ def snapshot_without_calibration(platform):
 
     station = snap.ensure_station(platform.meta, "sim6", WS)
     cur = snap.current_snapshot(platform.meta, station)
-    bare = StationSnapshot(workspace_id=WS, station_id=station.id, version=cur.version + 1, devices=cur.devices,
-                           calibrations=(), safety_profile=cur.safety_profile, control_hz=cur.control_hz)
+    bare = StationSnapshot(
+        workspace_id=WS,
+        station_id=station.id,
+        version=cur.version + 1,
+        devices=cur.devices,
+        calibrations=(),
+        safety_profile=cur.safety_profile,
+        control_hz=cur.control_hz,
+    )
     return snap.save_snapshot(platform.meta, station, bare)
 
 

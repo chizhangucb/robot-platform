@@ -1,8 +1,9 @@
 """Workspaces, roles, station assignment and agent keys, through the operations both the API and CLI call."""
+
 import pytest
 
 from rplat.api.membership_log import LOG_TYPE
-from rplat.api.auth import (ADMIN, ENGINEER, OPERATOR, PERMISSIONS, ROLE_PERMISSIONS, Access, Forbidden, NotFound)
+from rplat.api.auth import ADMIN, ENGINEER, OPERATOR, PERMISSIONS, ROLE_PERMISSIONS, Access, Forbidden, NotFound
 from rplat.safety.tokens import TokenLedger, token_problems
 from rplat.schema import Event, Member, Role, StartToken, Workspace
 from rplat.slots import AuthError
@@ -18,6 +19,7 @@ def test_first_login_gets_its_own_empty_workspace_as_admin_and_engineer(plat, ac
     assert plat.meta.get(Workspace, ws).workspace_id == ws
     from rplat.store.scope import scoped
     from rplat.schema import Station
+
     assert scoped(plat.meta, ws).find(Station) == []  # empty
     assert access.me(tok)["workspaces"] == me["workspaces"]  # a second call makes nothing new
     assert len(plat.meta.find(Workspace)) == 1
@@ -33,10 +35,12 @@ def test_a_new_login_sees_nothing_of_another_workspace(people, access):
     with pytest.raises(NotFound) as missing:
         access.authorize(bob, "ws_0000000000000000", "workspace:read")
     assert str(missing.value) == "workspace ws_0000000000000000 not found"  # the same words: existence leaks nothing
-    for op in (lambda: access.list_members(bob, ws),
-               lambda: access.add_member(bob, ws, email="bob@example.com", roles=[ADMIN]),
-               lambda: access.add_agent(bob, ws, display_name="sneaky", roles=[ENGINEER]),
-               lambda: access.issue_start_token(bob, ws, people["s1"], method="station_button")):
+    for op in (
+        lambda: access.list_members(bob, ws),
+        lambda: access.add_member(bob, ws, email="bob@example.com", roles=[ADMIN]),
+        lambda: access.add_agent(bob, ws, display_name="sneaky", roles=[ENGINEER]),
+        lambda: access.issue_start_token(bob, ws, people["s1"], method="station_button"),
+    ):
         with pytest.raises(NotFound):
             op()
 
@@ -258,9 +262,19 @@ def test_every_change_leaves_an_event(people, access, plat):
     access.remove_member(alice, ws, m["member_id"])
     events = plat.meta.find(Event, workspace_id=ws)
     assert [e.type for e in events if e.type != LOG_TYPE] == [
-        "member_bound", "member_added", "agent_added", "member_bound", "start_token_issued",
-        "member_removed"]  # bound: Alice's home, then Bob claiming his membership
+        "member_bound",
+        "member_added",
+        "agent_added",
+        "member_bound",
+        "start_token_issued",
+        "member_removed",
+    ]  # bound: Alice's home, then Bob claiming his membership
     # and each change is one entry in the workspace's membership log, in order
     assert [e.data["op"] for e in events if e.type == LOG_TYPE] == [
-        "add_member", "add_agent", "claim", "start_token", "remove_member"]
+        "add_member",
+        "add_agent",
+        "claim",
+        "start_token",
+        "remove_member",
+    ]
     assert [e.type for e in plat.meta.find(Event, workspace_id=people["bob_ws"])] == ["member_bound"]

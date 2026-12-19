@@ -1,4 +1,5 @@
 """``rplat jobs``: run by config, resume, list (state, cost so far, anything still running), sweep; exit codes."""
+
 from __future__ import annotations
 
 import json
@@ -23,12 +24,30 @@ def cli(tmp_path, monkeypatch):
         r = CliRunner().invoke(build_app(), [str(a) for a in args])
         assert r.exit_code == code, r.output
         return r
+
     return run
 
 
 def train(*extra, steps=40):
-    return ["jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "60", "--member", MEM, *extra, "--",
-            "python", SCRIPT, str(steps), "10", "0.02"]
+    return [
+        "jobs",
+        "run",
+        "--on",
+        "gpu",
+        "--name",
+        "fit",
+        "--max-seconds",
+        "60",
+        "--member",
+        MEM,
+        *extra,
+        "--",
+        "python",
+        SCRIPT,
+        str(steps),
+        "10",
+        "0.02",
+    ]
 
 
 def test_a_dropped_run_resumes_and_list_shows_both_attempts_and_nothing_running(cli):
@@ -45,8 +64,23 @@ def test_a_dropped_run_resumes_and_list_shows_both_attempts_and_nothing_running(
 
 def test_an_ignored_terminate_is_asked_again(cli):
     """--inject-leak: the provider ignores the runner's first terminate; the teardown asks again and it stops."""
-    out = cli("jobs", "run", "--on", "gpu", "--name", "leak", "--max-seconds", "10", "--member", MEM,
-              "--inject-leak", "--teardown-s", "3", "--", "true").stdout
+    out = cli(
+        "jobs",
+        "run",
+        "--on",
+        "gpu",
+        "--name",
+        "leak",
+        "--max-seconds",
+        "10",
+        "--member",
+        MEM,
+        "--inject-leak",
+        "--teardown-s",
+        "3",
+        "--",
+        "true",
+    ).stdout
     assert "succeeded" in out and "LEFTOVER" not in out
     assert "nothing" in cli("jobs", "list").stdout.split("still running:")[-1]
 
@@ -72,8 +106,23 @@ def test_targets_and_refusals(cli):
     out = cli("jobs", "targets").stdout
     assert "gpu: fake_cloud (paid) (fake)  ready" in out
     cli("jobs", "run", "--on", "nope", "--name", "x", "--max-seconds", "5", "--member", MEM, "--", "true", code=2)
-    cli("jobs", "run", "--on", "gpu", "--name", "x", "--max-seconds", "5", "--member", MEM, "--env", "bad", "--",
-        "true", code=2)
+    cli(
+        "jobs",
+        "run",
+        "--on",
+        "gpu",
+        "--name",
+        "x",
+        "--max-seconds",
+        "5",
+        "--member",
+        MEM,
+        "--env",
+        "bad",
+        "--",
+        "true",
+        code=2,
+    )
     cli("jobs", "resume", "job_0000000000000000", "--member", MEM, code=2)
 
 
@@ -116,8 +165,24 @@ def test_a_teardown_the_provider_cannot_confirm_exits_1_and_says_so(cli, monkeyp
 
     monkeypatch.setattr(FakeCloud, "resources", resources)
     monkeypatch.setattr(FakeCloud, "status", status)
-    r = cli("jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "10", "--member", MEM, "--teardown-s", "1",
-            "--json", "--", "true", code=1)
+    r = cli(
+        "jobs",
+        "run",
+        "--on",
+        "gpu",
+        "--name",
+        "fit",
+        "--max-seconds",
+        "10",
+        "--member",
+        MEM,
+        "--teardown-s",
+        "1",
+        "--json",
+        "--",
+        "true",
+        code=1,
+    )
     d = json.loads(r.stdout)
     (a,) = d["attempts"]
     assert a["actual_id"] is None and "could not be read" in a["teardown_unconfirmed"]
@@ -125,6 +190,20 @@ def test_a_teardown_the_provider_cannot_confirm_exits_1_and_says_so(cli, monkeyp
     monkeypatch.setattr(FakeCloud, "resources", real_res)
     alerts = json.loads(cli("jobs", "list", "--json").stdout)["alerts"]
     assert any("teardown could not be confirmed" in x["data"]["why"] for x in alerts)
-    text = cli("jobs", "run", "--on", "gpu", "--name", "fit", "--max-seconds", "10", "--member", MEM,
-               "--teardown-s", "1", "--", "true").stdout
+    text = cli(
+        "jobs",
+        "run",
+        "--on",
+        "gpu",
+        "--name",
+        "fit",
+        "--max-seconds",
+        "10",
+        "--member",
+        MEM,
+        "--teardown-s",
+        "1",
+        "--",
+        "true",
+    ).stdout
     assert "TEARDOWN UNCONFIRMED" not in text

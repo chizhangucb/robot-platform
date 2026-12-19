@@ -7,6 +7,7 @@
   (``rplat data revise``), never "no admin decided"; a looping ``login.json`` is named a loop; an unreadable home is
   refused by name, not a sqlite traceback.
 - CHI-993: an index manifest of a format this build does not read is refused by name, never read as empty."""
+
 import json
 import os
 import sys
@@ -20,7 +21,15 @@ from typer.testing import CliRunner
 from rplat.adapters.data_source.lerobot_import import LeRobotImport
 from rplat.api.local_owner import LocalOwnerRefused, login_state, plain_local_home, upgrade_older_licence_rows
 from rplat.cli import build_app
-from rplat.data.index import IMPORT_EVENT, LICENSE_UNKNOWN, MANIFEST, Index, IndexCorrupt, RightsRefused, license_row_recorded
+from rplat.data.index import (
+    IMPORT_EVENT,
+    LICENSE_UNKNOWN,
+    MANIFEST,
+    Index,
+    IndexCorrupt,
+    RightsRefused,
+    license_row_recorded,
+)
 from rplat.data.loader import training_view
 from rplat.data.source_ingest import Target, index_and_gate_all, write_sessions
 from rplat.platform import Platform
@@ -52,8 +61,12 @@ def imported(home, idx, tmp_path, name, provenance=None, world=None, **kw):
     With ``world``, its datasets learn where the raw file is."""
     src = LeRobotImport(write_dataset(tmp_path / name, episodes=1, video=False, **kw))
     prov = {**src.provenance(), **({"provenance": provenance} if provenance else {})}
-    written = write_sessions(src.episodes(10**6), Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32,
-                                                         home / "raw"), prov, nominal_hz=src.fps)
+    written = write_sessions(
+        src.episodes(10**6),
+        Target(LOCAL, new_id("sta"), new_id("snap"), "ab" * 32, home / "raw"),
+        prov,
+        nominal_hz=src.fps,
+    )
     assert all(r.gate_passed for r in index_and_gate_all(written, idx))
     if world is not None:
         for w in written:
@@ -244,8 +257,9 @@ def test_captured_data_is_still_covered_beside_a_crafted_import(home, tmp_path):
     line = upgrade_older_licence_rows(idx, plat.meta)
     assert "1 licence row(s)" in line and "1 not captured here" in line, line
     (owner,) = owners(plat.meta)
-    assert idx.license_row(cap)["member_id"] == owner.id and license_row_recorded(plat.meta, LOCAL,
-                                                                                  idx.license_row(cap))
+    assert idx.license_row(cap)["member_id"] == owner.id and license_row_recorded(
+        plat.meta, LOCAL, idx.license_row(cap)
+    )
     assert not license_row_recorded(plat.meta, LOCAL, idx.license_row(crafted))
 
 
@@ -277,7 +291,8 @@ def test_a_revision_built_before_a_decision_names_the_fix_not_no_decision(home, 
     else:  # a copy carrying another licence names the decision it lacks (Grok pass)
         assert "the latest licence decision recorded for captured episode" in msg and "is 'mit'" in msg, msg
     assert "run rplat data revise again with the episode" in msg and msg.endswith(
-        ": no training or export from this copy until then"), msg
+        ": no training or export from this copy until then"
+    ), msg
     code, out = run("data", "allow-export", eid, "lerobot")  # the grant names the same fix
     assert code == 1 and "run rplat data revise again" in out and "decides a licence with" not in out, out
     rev2 = world.revise([{"step": "curate"}]).revision  # the named fix works

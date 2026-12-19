@@ -9,6 +9,7 @@ horizon and the exact count of values in Python (which hands the lock over), and
 The timing of the worst replies is ``test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop`` (a timing
 module, so it runs alone on CI); these are the behaviours, which need no clock.
 """
+
 import json
 
 import pytest
@@ -28,8 +29,13 @@ def largest_horizon(names: list[str]) -> int:
 
 
 def scripted(horizon: int | None = None):
-    p = slots.create("policy", "scripted", waypoints=[SIX, [x + 0.3 for x in SIX]], speed=0.5,
-                     **({"horizon": horizon} if horizon else {}))
+    p = slots.create(
+        "policy",
+        "scripted",
+        waypoints=[SIX, [x + 0.3 for x in SIX]],
+        speed=0.5,
+        **({"horizon": horizon} if horizon else {}),
+    )
     p.load(None)
     return p
 
@@ -54,8 +60,9 @@ def reply(c, **chunk) -> bytes:
     """A reply to call ``x`` from ``c``'s session: the right chunk of zeros, with ``chunk``'s fields in its place."""
     names = list(c.action_spec().names)
     good = {"names": names, "horizon": c.horizon, "dt": 0.02, "data": [0] * (c.horizon * len(names))}
-    return json.dumps({"call_id": "x", "identity": c.identity, "chunk": {**good, **chunk}},
-                      separators=(",", ":")).encode()
+    return json.dumps(
+        {"call_id": "x", "identity": c.identity, "chunk": {**good, **chunk}}, separators=(",", ":")
+    ).encode()
 
 
 def worst_replies(c) -> dict[str, bytes]:
@@ -78,8 +85,7 @@ def worst_replies(c) -> dict[str, bytes]:
         # numbers as long as a JSON parse takes (4,299 digits): a repr of a short list of them is quadratic
         "big numbers": fill(env + b'"names":[[', b"7" * 4299, b']],"horizon":%d,"dt":0.02,"data":[0]}}' % h),
     }
-    for kind, item in (("numbers", b"0"), ("texts", b'""'), ("nulls", b"null"), ("lists", b"[]"),
-                       ("objects", b"{}")):
+    for kind, item in (("numbers", b"0"), ("texts", b'""'), ("nulls", b"null"), ("lists", b"[]"), ("objects", b"{}")):
         out[kind] = fill(env + rows + b'"data":[', item, b"]}}")
     return out
 
@@ -101,8 +107,10 @@ def test_the_worst_replies_are_at_the_cap_and_only_the_largest_good_one_is_accep
                 at_cap.decode_infer_reply(body, "x")
 
 
-@pytest.mark.parametrize("kind", ["numbers", "texts", "nulls", "lists", "objects", "names", "keys",
-                                  "right count, not numbers", "big numbers"])
+@pytest.mark.parametrize(
+    "kind",
+    ["numbers", "texts", "nulls", "lists", "objects", "names", "keys", "right count, not numbers", "big numbers"],
+)
 def test_a_reply_not_of_the_session_shape_is_refused_before_the_schema_reads_it(at_cap, monkeypatch, kind):
     body = worst_replies(at_cap)[kind]
     monkeypatch.setattr(http, "_reply_model", lambda: pytest.fail("the schema read a reply of the wrong shape"))
@@ -213,12 +221,16 @@ def test_no_refusal_echoes_what_the_server_sent(at_cap):
 
 def test_a_reconnect_with_the_same_specs_written_another_way_is_accepted(monkeypatch):
     """Round 1: nulls left out and defaults not written are the same specs; a changed spec is still refused."""
+
     def lean(info):
         def drop(d):
             return {k: v for k, v in d.items() if v is not None and not (k == "history" and v == 1)}
 
-        return {**info, "observation_spec": [drop(p) for p in info["observation_spec"]],
-                "action_spec": {"parts": [drop(p) for p in info["action_spec"]["parts"]]}}
+        return {
+            **info,
+            "observation_spec": [drop(p) for p in info["observation_spec"]],
+            "action_spec": {"parts": [drop(p) for p in info["action_spec"]["parts"]]},
+        }
 
     with FakeRemoteServer(scripted(), address="unix") as server:
         c = connect(server.url)
@@ -227,13 +239,16 @@ def test_a_reconnect_with_the_same_specs_written_another_way_is_accepted(monkeyp
         real = http.info_for
         monkeypatch.setattr(fake_remote, "info_for", lambda *a, **k: lean(real(*a, **k)))
         assert lean(real(server.policy, server_version="v", artifact_sha256=None)) != real(
-            server.policy, server_version="v", artifact_sha256=None)
+            server.policy, server_version="v", artifact_sha256=None
+        )
         server.drop_next = True
         with pytest.raises(RemotePolicyError):
             c.infer(inp)
         c.infer(inp)  # the new connection's info, written another way, is the loaded policy's
-        moved = lambda *a, **k: {**(i := lean(real(*a, **k))),  # noqa: E731
-                                 "observation_spec": [{**i["observation_spec"][0], "kind": "other"}]}
+        moved = lambda *a, **k: {
+            **(i := lean(real(*a, **k))),  # noqa: E731
+            "observation_spec": [{**i["observation_spec"][0], "kind": "other"}],
+        }
         monkeypatch.setattr(fake_remote, "info_for", moved)
         server.drop_next = True
         with pytest.raises(RemotePolicyError):
@@ -269,8 +284,9 @@ def test_a_reconnect_whose_specs_differ_is_refused_before_the_schema_reads_them(
         with pytest.raises(RemotePolicyError):
             c.infer(inp)
         real = http.info_for
-        monkeypatch.setattr(fake_remote, "info_for",
-                            lambda *a, **k: {**real(*a, **k), "action_spec": {"parts": [{}] * 15_000}})
+        monkeypatch.setattr(
+            fake_remote, "info_for", lambda *a, **k: {**real(*a, **k), "action_spec": {"parts": [{}] * 15_000}}
+        )
         monkeypatch.setattr(ActionSpec, "model_validate", classmethod(lambda *a, **k: pytest.fail("schema read it")))
         calls = server.calls
         with pytest.raises(WrongReply, match="specs differ"):

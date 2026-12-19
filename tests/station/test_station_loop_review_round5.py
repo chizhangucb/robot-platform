@@ -2,6 +2,7 @@
 recording: the episode holds and ends, one best-effort ``record_failed`` event names the part, nothing else is
 written, nothing is ever written twice, and the A02 gate refuses the episode. Abandoned calls are taken off their
 list only once their marker is written. Close and reset wait one deadline, never two."""
+
 import dataclasses
 import logging
 import sys
@@ -39,13 +40,19 @@ class Futures(Counting):
 
     def infer(self, x):
         ch = super().infer(x)
-        return ch.model_copy(update={
-            "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
-            "predicted_frames": (PredictedFrame(role="review_cam", offset=0, format="jpeg", data=b"image"),)})
+        return ch.model_copy(
+            update={
+                "predicted_states": PredictedStates(names=ch.names, horizon=ch.horizon, dt=ch.dt, data=ch.data),
+                "predicted_frames": (PredictedFrame(role="review_cam", offset=0, format="jpeg", data=b"image"),),
+            }
+        )
 
 
-TOPICS = {"chunk": "/policy/chunk", "predicted_states": "/policy/predicted_states",
-          "predicted_frame": "/policy/predicted/review_cam/image"}
+TOPICS = {
+    "chunk": "/policy/chunk",
+    "predicted_states": "/policy/predicted_states",
+    "predicted_frame": "/policy/predicted/review_cam/image",
+}
 
 
 def futures_rig(tmp_path, **kw):
@@ -92,8 +99,9 @@ def test_a_failed_write_ends_the_recording_so_no_later_reply_overtakes_it(tmp_pa
         for topic in TOPICS.values():
             assert second.call_id not in ids(r, topic)  # nothing after the failure, so nothing out of order
             assert ids(r, topic).count(first.call_id) <= 1
-        assert events(r, "record_failed") == [{"part": part, "error": "OSError: first reply write failed",
-                                               "policy_call_id": first.call_id}]
+        assert events(r, "record_failed") == [
+            {"part": part, "error": "OSError: first reply write failed", "policy_call_id": first.call_id}
+        ]
     finally:
         setattr(r.writer, part, original)
         r.writer.close()
@@ -149,7 +157,7 @@ def test_a_failed_write_mid_episode_holds_ends_the_episode_and_the_gate_refuses_
     rd = r.read()
     types = [e["type"] for e in rd.events()]
     i = types.index("record_failed")
-    assert all(t in ("episode_end", "episode_commit") for t in types[i + 1:])  # only the writer's own sealing
+    assert all(t in ("episode_end", "episode_commit") for t in types[i + 1 :])  # only the writer's own sealing
     report = gate_session(r.path)
     assert not report.passed
     assert [c.name for c in report.failed] == ["missing_fields"]
@@ -171,8 +179,17 @@ def _hung_rig(tmp_path, timeout=0):
     p = Held()
     r = rig(tmp_path, p)
     r.loop.executor.close()
-    ex = ChunkExecutor(p, r.loop.actions, steps_per_call=5, period_s=0.02, clock_ns=r.loop._now, dt=0.02,
-                       horizon=10, threaded=True, reset_timeout_s=timeout)
+    ex = ChunkExecutor(
+        p,
+        r.loop.actions,
+        steps_per_call=5,
+        period_s=0.02,
+        clock_ns=r.loop._now,
+        dt=0.02,
+        horizon=10,
+        threaded=True,
+        reset_timeout_s=timeout,
+    )
     r.loop.executor = ex
     r.loop.settings = dataclasses.replace(r.loop.settings, first_call_timeout_s=0)
     call = ex.request(inp(p), obs_ns=r.loop._now(), anchor=np.zeros(6), consumed=())

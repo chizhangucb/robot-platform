@@ -1,5 +1,6 @@
 """A11 cost ledger: estimates and actuals in exact money, a total cap, a per-job ask threshold whose yes comes only
 from a signed-in person, append-only rows, and the cap check and job start in one step."""
+
 from __future__ import annotations
 
 import json
@@ -9,9 +10,20 @@ import pytest
 from a10_kit import WS
 from a11_kit import estimate, people, policy
 
-from rplat.improve.ledger import (DEFAULT_ASK_ABOVE, DEFAULT_TOTAL_CAP, ApprovalRefused, Ledger, NoSignedInMember,
-                                  SignedInApprover, SpendPolicy, SpendRefused, approve, approver_for, money,
-                                  request_approval)
+from rplat.improve.ledger import (
+    DEFAULT_ASK_ABOVE,
+    DEFAULT_TOTAL_CAP,
+    ApprovalRefused,
+    Ledger,
+    NoSignedInMember,
+    SignedInApprover,
+    SpendPolicy,
+    SpendRefused,
+    approve,
+    approver_for,
+    money,
+    request_approval,
+)
 from rplat.platform import Platform
 from rplat.schema import CostEntry, Event, new_id
 
@@ -35,8 +47,9 @@ def test_money_is_exact_whole_cents(v, want):
     assert money(v, "x") == Decimal(want)
 
 
-@pytest.mark.parametrize("v", [12.5, 0.1, True, None, "", "  ", " 7 ", "NaN", "nan", "Infinity", "-1", -3, "1.005", "abc",
-                               [1], "1e9"])
+@pytest.mark.parametrize(
+    "v", [12.5, 0.1, True, None, "", "  ", " 7 ", "NaN", "nan", "Infinity", "-1", -3, "1.005", "abc", [1], "1e9"]
+)
 def test_money_refuses_floats_blank_nan_negative_and_fractions_of_a_cent(v):
     with pytest.raises(ValueError):
         money(v, "x")
@@ -57,11 +70,19 @@ def test_default_cap_zero_refuses_every_paid_job_and_admits_a_free_one(meta):
     assert row.kind == "estimate" and row.amount == Decimal("0.00")
 
 
-@pytest.mark.parametrize("spend,word", [
-    ({"total_cap": ""}, "blank"), ({"total_cap": "-1"}, "negative"), ({"total_cap": "NaN"}, "finite"),
-    ({"total_cap": 50.5}, "string"), ({"ask_above": None}, "string"), ({"ask_above": "-0.01"}, "negative"),
-    ({"total_cap": "50", "auto_approve": True}, "unknown keys"), ({"currency": "usd"}, "three-letter"),
-])
+@pytest.mark.parametrize(
+    "spend,word",
+    [
+        ({"total_cap": ""}, "blank"),
+        ({"total_cap": "-1"}, "negative"),
+        ({"total_cap": "NaN"}, "finite"),
+        ({"total_cap": 50.5}, "string"),
+        ({"ask_above": None}, "string"),
+        ({"ask_above": "-0.01"}, "negative"),
+        ({"total_cap": "50", "auto_approve": True}, "unknown keys"),
+        ({"currency": "usd"}, "three-letter"),
+    ],
+)
 def test_a_broken_cap_or_threshold_refuses_paid_jobs_by_name(meta, spend, word):
     pol = SpendPolicy.from_dict(spend, "improve.yaml")
     assert any(word in p for p in pol.problems), pol.problems
@@ -264,8 +285,19 @@ def test_no_setting_flag_or_environment_variable_stands_in_for_the_yes(meta, mon
     people(meta)  # a real workspace with members: the forged yes names none of them
     led = Ledger(meta, WS, policy())
     req = request_approval(meta, WS, estimate("7.50"), requested_by=MEM)
-    forged = meta.put(Event(workspace_id=WS, type="spend_approved", data={
-        "request_id": req.id, "amount": "7.50", "currency": "USD", "member_id": new_id("mem"), "subject": "x"}))
+    forged = meta.put(
+        Event(
+            workspace_id=WS,
+            type="spend_approved",
+            data={
+                "request_id": req.id,
+                "amount": "7.50",
+                "currency": "USD",
+                "member_id": new_id("mem"),
+                "subject": "x",
+            },
+        )
+    )
     with pytest.raises(SpendRefused, match="its member is not in the workspace"):
         led.admit(estimate("7.50"), requested_by=MEM, request=req, approval=forged)
 

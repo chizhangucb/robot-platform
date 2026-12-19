@@ -1,4 +1,5 @@
 """sim6 robot: determinism under seeds, scene resets, physics sanity, the sim watchdog, System 0 as the writer."""
+
 import numpy as np
 import pytest
 from sim6_loop import make_station
@@ -51,8 +52,9 @@ def test_the_simulator_refuses_other_scenes():
 def test_equipment_is_a_six_joint_so101_like_arm():
     r = Sim6Arm()
     eq = r.equipment()
-    assert eq.joint_order == [f"follower/{n}" for n in
-                              ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")]
+    assert eq.joint_order == [
+        f"follower/{n}" for n in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")
+    ]
     assert eq.dof == 6 and all(j.max_velocity for j in eq.arms[0].joints)
     assert eq.arms[0].serial == "sim6-follower" and r.devices()[0]["serial"] == "sim6-follower"
 
@@ -83,7 +85,9 @@ def test_seed_moves_the_ball_within_the_jitter_and_no_seed_is_nominal():
 
 def test_an_initial_condition_record_is_accepted_and_poses_are_honoured():
     clock, robot, s0, _ = make_station()
-    ic = InitialCondition(objects={"ball": [0.18, -0.05], "tray": [0.15, 0.17]}, arm_start={"follower": list(HOME)}, seed=3)
+    ic = InitialCondition(
+        objects={"ball": [0.18, -0.05], "tray": [0.15, 0.17]}, arm_start={"follower": list(HOME)}, seed=3
+    )
     with s0.running():
         s0.scene_reset(ic)
     o = robot.observe()
@@ -91,22 +95,27 @@ def test_an_initial_condition_record_is_accepted_and_poses_are_honoured():
     assert np.allclose(robot.truth()["tray_pos"][:2], [0.15, 0.17])
 
 
-@pytest.mark.parametrize("bad", [
-    {"arm_start": {"follower": [9.0] * 6}},
-    {"arm_start": {"follower": [0.0] * 5}},
-    {"objects": {"cube": [0.1, 0.1]}},
-    {"objects": {"ball": [0.1]}},
-    {"objects": {"ball": [float("nan"), 0.0]}},
-    {"lighting": "dim"},
-    {"sku": "A-1"},
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"arm_start": {"follower": [9.0] * 6}},
+        {"arm_start": {"follower": [0.0] * 5}},
+        {"objects": {"cube": [0.1, 0.1]}},
+        {"objects": {"ball": [0.1]}},
+        {"objects": {"ball": [float("nan"), 0.0]}},
+        {"lighting": "dim"},
+        {"sku": "A-1"},
+    ],
+)
 def test_a_bad_initial_condition_is_refused_and_changes_nothing(bad):
     clock, robot, s0, _ = make_station()
     before = (robot.observe().joints.copy(), robot.observe().extra["ball"].copy())
     with pytest.raises(ValueError):
         with s0.running():
             s0.scene_reset(bad)
-    assert np.array_equal(robot.observe().joints, before[0]) and np.array_equal(robot.observe().extra["ball"], before[1])
+    assert np.array_equal(robot.observe().joints, before[0]) and np.array_equal(
+        robot.observe().extra["ball"], before[1]
+    )
 
 
 def test_the_ball_rests_on_the_table_and_the_arm_holds_its_target():

@@ -1,6 +1,7 @@
 """PR 22 round 1: the live station must equal the enrolled snapshot, enrolling never overwrites approved state by
 accident, calibration files belong to one station and arm, writes are atomic, duplicate serials and replayed samples
 block, bad input is a named refusal, asset pins are part of the hash."""
+
 import json
 import os
 from dataclasses import replace
@@ -35,6 +36,7 @@ def cli_home(tmp_path, monkeypatch):
 
 # 1. the live snapshot must equal the enrolled one
 
+
 def test_a_station_that_differs_from_its_snapshot_blocks_naming_what_changed(world):
     r = world.check(SimWiring(control_hz=50.0), snapshot=True)
     assert [f.check for f in r.findings] == ["snapshot"]
@@ -58,7 +60,9 @@ def test_an_unchanged_station_passes_the_snapshot_check_with_equal_digests(world
 
 
 def test_the_snapshot_check_can_be_skipped_only_as_a_recorded_exception(world):
-    r = world.check(SimWiring(control_hz=50.0), snapshot=True, skips=[health.Skip("snapshot", "bench", "mem_00000000000000aa")])
+    r = world.check(
+        SimWiring(control_hz=50.0), snapshot=True, skips=[health.Skip("snapshot", "bench", "mem_00000000000000aa")]
+    )
     assert r.passed and [f.check for f, _ in r.waived] == ["snapshot"]
 
 
@@ -73,12 +77,21 @@ def test_cli_check_blocks_on_a_config_that_changes_control_hz(cli_home):
 
 # 2. enrolling over an enrolled station
 
+
 def test_enroll_over_a_drifted_device_is_refused_and_changes_nothing(world):
     world.device.write_calibration("follower", {"joint_offsets": [0.1] * 6, "gripper_scale": 1.0})
     before = world.files.read("follower")
     with world.live(nominal=True) as live, pytest.raises(snap.EnrollRefused, match="--replace") as e:
-        snap.enroll(world.platform.meta, world.platform.blob, world.station, live.found(), live.sensors, world.files,
-                    world.device, 30.0)
+        snap.enroll(
+            world.platform.meta,
+            world.platform.blob,
+            world.station,
+            live.found(),
+            live.sensors,
+            world.files,
+            world.device,
+            30.0,
+        )
     assert any("calibration" in c for c in e.value.changes)
     assert world.files.read("follower") == before and world.current().id == world.enrolled.id
 
@@ -93,8 +106,17 @@ def test_enroll_with_replace_keeps_the_old_calibration_and_bundle_and_says_so(wo
             def reference_image(self, role):
                 return refs[role][1]
 
-        done = snap.enroll(world.platform.meta, world.platform.blob, world.station, live.found(), Changed(), world.files,
-                           world.device, 30.0, replace=True)
+        done = snap.enroll(
+            world.platform.meta,
+            world.platform.blob,
+            world.station,
+            live.found(),
+            Changed(),
+            world.files,
+            world.device,
+            30.0,
+            replace=True,
+        )
     assert done.snapshot.version == 2 and world.current().id == done.snapshot.id
     assert world.files.read("follower")["joint_offsets"] == [0.1] * 6
     kept = [r for r in done.replaced if "old calibration file kept at" in r]
@@ -106,8 +128,16 @@ def test_enroll_with_replace_keeps_the_old_calibration_and_bundle_and_says_so(wo
 
 def test_enroll_of_an_unchanged_station_needs_no_replace(world):
     with world.live(nominal=True) as live:
-        done = snap.enroll(world.platform.meta, world.platform.blob, world.station, live.found(), live.sensors,
-                           world.files, world.device, 30.0)
+        done = snap.enroll(
+            world.platform.meta,
+            world.platform.blob,
+            world.station,
+            live.found(),
+            live.sensors,
+            world.files,
+            world.device,
+            30.0,
+        )
     assert done.replaced == [] and done.snapshot.id == world.enrolled.id
 
 
@@ -123,6 +153,7 @@ def test_cli_enroll_refuses_then_replaces(cli_home):
 
 
 # 3. calibration files belong to one station and arm; the fake gate covers every command
+
 
 def test_the_calibration_file_records_station_workspace_role_and_arm(world):
     doc = json.loads(world.files._path("follower").read_text())
@@ -166,8 +197,9 @@ def test_cli_restore_refuses_a_copied_file(cli_home):
     assert r.exit_code == 1 and "station_id" in r.output
 
 
-@pytest.mark.parametrize("args", [("enroll", "sim6"), ("snapshot", "sim6"), ("check", "sim6"),
-                                  ("restore", "sim6", "--role", "follower")])
+@pytest.mark.parametrize(
+    "args", [("enroll", "sim6"), ("snapshot", "sim6"), ("check", "sim6"), ("restore", "sim6", "--role", "follower")]
+)
 def test_every_station_command_refuses_fakes_before_touching_anything(cli_home, monkeypatch, args):
     monkeypatch.delenv("RPLAT_ALLOW_FAKES")
     r = run("station", *args)
@@ -176,6 +208,7 @@ def test_every_station_command_refuses_fakes_before_touching_anything(cli_home, 
 
 
 # 4. atomic writes
+
 
 def test_a_failed_write_leaves_the_old_file_whole_and_no_temp(world, monkeypatch):
     path = world.files._path("follower")
@@ -210,6 +243,7 @@ def test_the_device_calibration_write_is_atomic_too(world, monkeypatch):
 
 # 5. duplicate serials
 
+
 def test_two_roles_with_one_serial_block_and_name_both(world):
     with world.live() as live:
         orig = live.found()
@@ -222,6 +256,7 @@ def test_two_roles_with_one_serial_block_and_name_both(world):
 
 
 # 6. a replayed sample is not a live stream
+
 
 def test_the_same_sample_read_again_blocks_and_names_the_stream(world):
     with world.live() as live:
@@ -241,6 +276,7 @@ def test_the_same_sample_read_again_blocks_and_names_the_stream(world):
 
 
 # 7. bad input is a named refusal
+
 
 def test_an_unreadable_calibration_file_is_a_named_block_not_a_traceback(world):
     world.files._path("follower").write_text("{not json")
@@ -271,6 +307,7 @@ def test_a_bad_by_is_refused_before_anything_runs(cli_home, by):
 
 # 8. asset pins are part of the hash
 
+
 def test_the_arm_binding_carries_the_pinned_asset_hashes_and_a_changed_pin_changes_the_hash(world, monkeypatch):
     from rplat import assets
 
@@ -281,16 +318,19 @@ def test_the_arm_binding_carries_the_pinned_asset_hashes_and_a_changed_pin_chang
     # its own cell still matches, another pinned file changed
     monkeypatch.setattr(assets, "pins", lambda: {**real, "other_cell.xml": "0" * 64})
     with world.live() as live:
-        changed = snap.live_snapshot(world.platform.meta, world.platform.blob, world.station, live.found(), world.device,
-                                     30.0, 1)
+        changed = snap.live_snapshot(
+            world.platform.meta, world.platform.blob, world.station, live.found(), world.device, 30.0, 1
+        )
     assert changed.digest != world.enrolled.digest
     assert snap.diff_snapshots(world.enrolled, changed) == ["follower: params changed"]
 
 
 # round 2
 
-@pytest.mark.parametrize("args", [("enroll", "sim6"), ("snapshot", "sim6"), ("check", "sim6"),
-                                  ("restore", "sim6", "--role", "follower")])
+
+@pytest.mark.parametrize(
+    "args", [("enroll", "sim6"), ("snapshot", "sim6"), ("check", "sim6"), ("restore", "sim6", "--role", "follower")]
+)
 def test_the_fake_gate_runs_before_the_platform_opens_or_creates_anything(tmp_path, monkeypatch, args):
     from unittest.mock import patch
 
@@ -345,8 +385,10 @@ def test_a_reference_image_changed_in_storage_is_a_named_block(world):
     key = next(d.reference_image for d in world.enrolled.devices if d.role == "cam_front")
     world.platform.blob.put(key, world.platform.blob.get(key) + b"x")
     r = world.check()
-    assert any(f.check == "reference_image" and f.roles == ("cam_front",) and "no longer matches" in f.detail
-               for f in r.findings)
+    assert any(
+        f.check == "reference_image" and f.roles == ("cam_front",) and "no longer matches" in f.detail
+        for f in r.findings
+    )
 
 
 def test_cli_snapshot_and_enroll_name_a_bad_bundle_without_a_traceback(cli_home):

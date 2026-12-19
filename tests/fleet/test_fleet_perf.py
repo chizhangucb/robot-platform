@@ -3,6 +3,7 @@
 The budget is for a machine that can run ten stations at once: with fewer than ten CPUs the stations queue for
 cores and the ratio measures the machine, not the code, so the test skips naming that.
 """
+
 import multiprocessing
 import os
 import time
@@ -33,8 +34,17 @@ def test_ten_stations_side_by_side_within_three_times_one(tmp_path):
     stations = create_fleet(p, workspace_id=WS, template=t, n=11, sites=["s1"], allow_fakes=True).stations
     alone, ten = stations[0], stations[1:]
     task, ck = fc.scripted_checkpoint(p, WS, wiring_for(t, alone.name), True)
-    kw = {"episodes": TRIALS, "workspace_id": WS, "seed": 0, "episode_s": 12.0, "sim_time": True, "threaded": False,
-          "allow_fakes": True, "policy_name": "scripted", "sim_latency_s": 0.0}
+    kw = {
+        "episodes": TRIALS,
+        "workspace_id": WS,
+        "seed": 0,
+        "episode_s": 12.0,
+        "sim_time": True,
+        "threaded": False,
+        "allow_fakes": True,
+        "policy_name": "scripted",
+        "sim_latency_s": 0.0,
+    }
     kw["station_dir"] = station_dir(p, WS, alone.id)
     t0 = time.monotonic()
     with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")) as pool:
@@ -43,11 +53,21 @@ def test_ten_stations_side_by_side_within_three_times_one(tmp_path):
     assert error is None and len(result["episodes"]) == TRIALS
     plan = fc.fleet_plan(workspace_id=WS, task=task, template=t, stations=ten, checkpoint_id=ck.id, trials=TRIALS)
     t0 = time.monotonic()
-    runs = fc.run_fleet(p, plan, workspace_id=WS, wirings={s.id: wiring_for(t, s.name) for s in ten}, episode_s=12.0,
-                        allow_fakes=True, policy_name="scripted", workers=10)
+    runs = fc.run_fleet(
+        p,
+        plan,
+        workspace_id=WS,
+        wirings={s.id: wiring_for(t, s.name) for s in ten},
+        episode_s=12.0,
+        allow_fakes=True,
+        policy_name="scripted",
+        workers=10,
+    )
     all_ten = time.monotonic() - t0
     load = os.getloadavg()[0]
-    print(f"\nperf fleet: one station {one:.1f}s, ten side by side {all_ten:.1f}s, ratio {all_ten / one:.2f} "
-          f"(limit {LIMIT}), load {load:.2f}")
+    print(
+        f"\nperf fleet: one station {one:.1f}s, ten side by side {all_ten:.1f}s, ratio {all_ten / one:.2f} "
+        f"(limit {LIMIT}), load {load:.2f}"
+    )
     assert all(r.error is None and not r.result["stopped"] for r in runs)
     assert all_ten <= LIMIT * one

@@ -4,6 +4,7 @@ The server is a real SQLite meta store and a real local blob folder, built throu
 behind the storage cap), wrapped so every call fails with ``ConnectionError`` while the network is cut, the quota
 ledger included.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -124,8 +125,11 @@ class CutBlob(LocalBlobStore):
 
 def server_platform(root: Path, net: Net, cap: int | None = None) -> Platform:
     root.mkdir(parents=True, exist_ok=True)
-    return Platform(Config(home=root, cap_bytes=cap), meta=CutMeta(str(root / "meta.db"), net),
-                    blob=CutBlob(str(root / "blobs"), net))
+    return Platform(
+        Config(home=root, cap_bytes=cap),
+        meta=CutMeta(str(root / "meta.db"), net),
+        blob=CutBlob(str(root / "blobs"), net),
+    )
 
 
 class Rig:
@@ -155,8 +159,14 @@ class Rig:
 
     def run(self, episodes: int = 2, **kw: Any) -> Any:
         kw = {"episode_s": 0.5, "sim_time": True, "threaded": False, "policy_name": "scripted", **kw}
-        return run_sim_session(self.station, SimWiring(control_hz=50.0), episodes=episodes,
-                               workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, **kw)
+        return run_sim_session(
+            self.station,
+            SimWiring(control_hz=50.0),
+            episodes=episodes,
+            workspace_id=snap.LOCAL_WORKSPACE_ID,
+            allow_fakes=True,
+            **kw,
+        )
 
 
 def sha(b: bytes) -> str:
@@ -184,8 +194,12 @@ def station_view(station: Platform) -> tuple[dict[str, Any], dict[str, str]]:
 
 
 def server_view(server: Platform) -> tuple[dict[str, Any], dict[str, str]]:
-    recs = {(r.record_kind(), r.id): r for cls in ALL_RECORDS for r in server.meta.find(cls)
-            if r.workspace_id != SYSTEM_WORKSPACE_ID}  # the server's own storage alerts are not the station's
+    recs = {
+        (r.record_kind(), r.id): r
+        for cls in ALL_RECORDS
+        for r in server.meta.find(cls)
+        if r.workspace_id != SYSTEM_WORKSPACE_ID
+    }  # the server's own storage alerts are not the station's
     files = {k: sha(server.blob.get(k)) for k in server.blob.list()}
     return recs, files
 
@@ -193,7 +207,7 @@ def server_view(server: Platform) -> tuple[dict[str, Any], dict[str, str]]:
 def assert_same(station: Platform, server: Platform) -> None:
     s_recs, s_files = station_view(station)
     v_recs, v_files = server_view(server)
-    assert set(v_recs) == set(s_recs), (sorted(set(s_recs) ^ set(v_recs)))
+    assert set(v_recs) == set(s_recs), sorted(set(s_recs) ^ set(v_recs))
     for k, r in s_recs.items():
         assert v_recs[k] == r, k
     assert v_files == s_files

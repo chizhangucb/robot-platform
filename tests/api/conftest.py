@@ -1,4 +1,5 @@
 """Fixtures for login, workspaces and roles: a local platform, the fake login, and people who sign in."""
+
 import pytest
 
 from rplat.adapters.login.fake import FakeLogin
@@ -24,10 +25,12 @@ def access(plat, login):
 @pytest.fixture
 def sign_in(login):
     """A person signs in by email link; returns their token."""
+
     def go(email: str, via=None) -> str:
         via = via or login
         ch = via.start_email_link(email)
         return via.complete_email_link(ch, via.inbox(email)).token
+
     return go
 
 
@@ -35,6 +38,7 @@ def sign_in(login):
 def home_of(access):
     def go(token: str) -> str:
         return next(w["workspace_id"] for w in access.me(token)["workspaces"] if w["home"])
+
     return go
 
 
@@ -44,6 +48,7 @@ def add_station(plat):
         from rplat.schema import Station
 
         return plat.meta.put(Station(workspace_id=workspace_id, name=name)).id
+
     return go
 
 

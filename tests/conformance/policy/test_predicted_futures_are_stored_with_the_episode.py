@@ -6,6 +6,7 @@ futures are found by its id, the frame bytes decode to the picture the policy pr
 The policy runs in this process and behind the fake policy server (``policy:http``), so the remote path stores them
 the same way. The station is the sim6 control loop rig of ``tests/station`` (sim time, real System 0).
 """
+
 import io
 import sys
 from pathlib import Path
@@ -58,13 +59,16 @@ class Foresight(Policy):
         self.predicted: list[bytes] = []
 
     def observation_spec(self):
-        return (ObservationPart(key=f"{ROLE}/joint_states", kind="joint_state", role=ROLE, shape=(6,), history=2),
-                ObservationPart(key=CAM, kind="image", role=CAM, shape=SIZE),
-                ObservationPart(key="instruction", kind="language"))
+        return (
+            ObservationPart(key=f"{ROLE}/joint_states", kind="joint_state", role=ROLE, shape=(6,), history=2),
+            ObservationPart(key=CAM, kind="image", role=CAM, shape=SIZE),
+            ObservationPart(key="instruction", kind="language"),
+        )
 
     def action_spec(self):
-        return ActionSpec(parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad",
-                                            components=JOINTS)])
+        return ActionSpec(
+            parts=[ActionPart(arm=ROLE, space="joint_position", reference="absolute", units="rad", components=JOINTS)]
+        )
 
     def load(self, artifact_path):
         pass
@@ -83,10 +87,14 @@ class Foresight(Policy):
         img[:4, :4, 1] = len(self.predicted) % 256
         body = png(img)
         self.predicted.append(body)
-        return ActionChunk(names=names, horizon=self.HORIZON, dt=1 / RATE, data=data,
-                           predicted_states=PredictedStates(names=names, horizon=self.HORIZON, dt=1 / RATE, data=data),
-                           predicted_frames=(PredictedFrame(role=CAM, offset=self.HORIZON - 1, format="png",
-                                                            data=body),))
+        return ActionChunk(
+            names=names,
+            horizon=self.HORIZON,
+            dt=1 / RATE,
+            data=data,
+            predicted_states=PredictedStates(names=names, horizon=self.HORIZON, dt=1 / RATE, data=data),
+            predicted_frames=(PredictedFrame(role=CAM, offset=self.HORIZON - 1, format="png", data=body),),
+        )
 
 
 @pytest.fixture(autouse=True)

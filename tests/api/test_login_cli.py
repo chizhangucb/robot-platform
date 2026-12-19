@@ -1,4 +1,5 @@
 """`rplat login` and `rplat members`: what a person sees at the command line, through the same checks as the API."""
+
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def cli(tmp_path, monkeypatch, plat):
 def _sign_in(cli, email):
     code, out = cli("--json", "login", "--email", email, input=f"{CODE}\n")
     assert code == 0, out
-    return json.loads(out[out.index("{"):])
+    return json.loads(out[out.index("{") :])
 
 
 def test_login_makes_a_home_and_keeps_the_token_private(cli, tmp_path):
@@ -67,6 +68,7 @@ def test_a_wrong_code_signs_nobody_in(cli, tmp_path):
 
 def test_members_add_gives_access_only_after_the_add(cli, plat):
     from rplat.schema import Station
+
     alice = _sign_in(cli, "alice@example.com")
     ws = alice["workspaces"][0]["workspace_id"]
     sta = plat.meta.put(Station(workspace_id=ws, name="bench")).id
@@ -75,11 +77,21 @@ def test_members_add_gives_access_only_after_the_add(cli, plat):
     assert [w["workspace_id"] for w in bob["workspaces"]] != [ws]
     code, out = cli("members", "list", "--workspace", ws)
     assert code == 1 and f"workspace {ws} not found" in out
-    code, out = cli("members", "add", "bob@example.com", "--role", "operator", "--station", sta, "--workspace", ws,
-                    token=alice_token)
+    code, out = cli(
+        "members",
+        "add",
+        "bob@example.com",
+        "--role",
+        "operator",
+        "--station",
+        sta,
+        "--workspace",
+        ws,
+        token=alice_token,
+    )
     assert code == 0 and "operator" in out and sta in out, out
     code, out = cli("--json", "login", "--email", "bob@example.com", input=f"{CODE}\n")
-    spaces = {w["workspace_id"]: w for w in json.loads(out[out.index("{"):])["workspaces"]}
+    spaces = {w["workspace_id"]: w for w in json.loads(out[out.index("{") :])["workspaces"]}
     assert spaces[ws]["roles"] == ["operator"] and spaces[ws]["start_stations"] == [sta]
     code, out = cli("members", "list", "--workspace", ws)  # an Operator may not list members
     assert code == 1 and "member:read" in out
@@ -100,6 +112,7 @@ def test_members_default_to_your_own_workspace_and_agents_get_a_key_once(cli):
 
 def test_members_grant_assign_and_remove(cli, plat):
     from rplat.schema import Station
+
     alice = _sign_in(cli, "alice@example.com")
     ws = alice["workspaces"][0]["workspace_id"]
     sta = plat.meta.put(Station(workspace_id=ws, name="bench")).id
@@ -146,8 +159,9 @@ def test_login_says_why_in_one_line_when_supabase_cannot_be_asked(tmp_path, monk
         stub.mail_limit = 0
     else:
         stub.down = True
-    login = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
-                          transport=stub.transport())
+    login = SupabaseLogin(
+        url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key, transport=stub.transport()
+    )
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(login_cli, "_login", lambda: login)
     monkeypatch.setattr(login_cli, "_platform", lambda: plat)

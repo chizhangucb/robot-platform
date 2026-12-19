@@ -1,5 +1,6 @@
 """`rplat motion submit/review/run/show`: exit codes, who may do what, and the live proof's shape (submit, review,
 run; one byte changed; the retry refused with nothing moved)."""
+
 from __future__ import annotations
 
 import json
@@ -80,9 +81,23 @@ def test_run_on_another_station_than_the_config_names_is_refused(platform, appro
 def test_a_fresh_process_dry_runs_clean(platform, agent_key, motion_file):
     """A cold process loads modules lazily: the dry run is warmed first, so no module loads while it is armed."""
     env = {**os.environ, "RPLAT_HOME": str(platform.home), "RPLAT_ALLOW_FAKES": "1", "RPLAT_AGENT_KEY": agent_key}
-    r = subprocess.run([sys.executable, "-c", "from rplat.cli import main; main()", "motion", "submit",
-                        str(motion_file), "--station", "sim6", "--json"], capture_output=True, text=True, env=env,
-                       timeout=120)
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from rplat.cli import main; main()",
+            "motion",
+            "submit",
+            str(motion_file),
+            "--station",
+            "sim6",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["dry_run"]["ok"]
 
@@ -96,18 +111,30 @@ def test_run_with_a_robot_the_station_is_not_enrolled_with_is_refused_cleanly(pl
     cfg.write_text("station: sim6\nrobot: so101_fakebus\n")
     r = cli("motion", "run", approved, "--station", "sim6", "--config", str(cfg), "--episode-s", "4")
     assert r.exit_code == 2 and (r.exception is None or isinstance(r.exception, SystemExit)), r.output
-    assert "refused: the station config's robot 'so101_fakebus' is not the arm station sim6 is enrolled with" \
-        in r.output and "nothing moved" in r.output and "Traceback" not in r.output
+    assert (
+        "refused: the station config's robot 'so101_fakebus' is not the arm station sim6 is enrolled with" in r.output
+        and "nothing moved" in r.output
+        and "Traceback" not in r.output
+    )
     assert refusals(platform, "run") and sessions(platform) == []
 
 
 def test_run_text_reports_clamped_rows_and_a_stopping_check():
     from rplat.cli.motion import _run_text
 
-    r = {"sha256": "a" * 64, "approved_by": ["mem_1"], "session_id": "ses_1", "file_state": "sealed and indexed",
-         "episode_id": "ep_1", "end_reason": "stop_latch", "completed": False,
-         "steps": [{"skill": "agent_motion", "state": "stopped"}], "stopped": "Stopped: stop latch: x",
-         "clamped_rows": 2, "stopped_by_check": {"stage": "running", "reason": "was rejected by ['mem_2']"}}
+    r = {
+        "sha256": "a" * 64,
+        "approved_by": ["mem_1"],
+        "session_id": "ses_1",
+        "file_state": "sealed and indexed",
+        "episode_id": "ep_1",
+        "end_reason": "stop_latch",
+        "completed": False,
+        "steps": [{"skill": "agent_motion", "state": "stopped"}],
+        "stopped": "Stopped: stop latch: x",
+        "clamped_rows": 2,
+        "stopped_by_check": {"stage": "running", "reason": "was rejected by ['mem_2']"},
+    }
     text = _run_text(r)
     assert "System 0 clamped 2 of the motion's rows" in text
     assert "stopped by the check at running: was rejected by ['mem_2']" in text

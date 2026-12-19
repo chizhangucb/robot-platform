@@ -1,4 +1,5 @@
 """B09 review round 1: the fit is honest, and the P2 and P3 holes are closed."""
+
 import json
 
 import numpy as np
@@ -32,8 +33,16 @@ def test_a_rough_outcome_does_not_fool_the_fit(sim6_scene):
     anything it cannot pin down is reported, never called ok."""
     for seed in range(6):
         trials = make_trials(24, seed)
-        r = identify(sim6_scene, jittery, specs(), trials, real(trials, jittery, noise=0.0002, seed=seed), seed=1,
-                     tolerance=TOL, noise_floor=0.0002)
+        r = identify(
+            sim6_scene,
+            jittery,
+            specs(),
+            trials,
+            real(trials, jittery, noise=0.0002, seed=seed),
+            seed=1,
+            tolerance=TOL,
+            noise_floor=0.0002,
+        )
         v = r.values()
         near = abs(v[MASS] / 0.034 - 1) <= 0.05 and abs(v[f"{ROLL}[2]"] / 0.02 - 1) <= 0.05
         assert near or not r.usable, f"seed {seed}: usable but off: {v}"
@@ -42,12 +51,20 @@ def test_a_rough_outcome_does_not_fool_the_fit(sim6_scene):
 
 def test_error_bars_are_floored_by_the_scatter_across_restarts(sim6_scene):
     """Equal-cost fits that disagree widen the error bar: a landscape with a flat valley cannot report a tight bar."""
+
     def valley(values, trial):  # only the product of mass and rolling friction matters, so the trials fix one curve
         return trial["a"] * values[MASS] * values[ROLL][2] * 100.0
 
     trials = make_trials(24)
-    r = identify(sim6_scene, valley, specs(), trials, [valley({MASS: 0.034, ROLL: (1, 1, 0.02)}, t) for t in trials], seed=1,
-                 tolerance=TOL)
+    r = identify(
+        sim6_scene,
+        valley,
+        specs(),
+        trials,
+        [valley({MASS: 0.034, ROLL: (1, 1, 0.02)}, t) for t in trials],
+        seed=1,
+        tolerance=TOL,
+    )
     assert not r.usable and any(s in ("collinear", "unidentifiable", "at_bound") for s in r.statuses.values())
 
 
@@ -72,7 +89,15 @@ def test_a_run_that_overruns_in_its_last_held_out_call_is_not_returned(sim6_scen
     trials = make_trials(24)
     obs = real(trials)
     count = [0]
-    identify(sim6_scene, lambda v, t: (count.__setitem__(0, count[0] + 1), toy(v, t))[1], specs(), trials, obs, seed=1, tolerance=TOL)
+    identify(
+        sim6_scene,
+        lambda v, t: (count.__setitem__(0, count[0] + 1), toy(v, t))[1],
+        specs(),
+        trials,
+        obs,
+        seed=1,
+        tolerance=TOL,
+    )
     total = count[0]
     now, calls = [0.0], [0]
 
@@ -154,7 +179,9 @@ def test_fitting_one_friction_element_does_not_promote_the_others(sim6_scene):
     r, _ = fit(sim6_scene)
     new = sysid.apply(sim6_scene, r)
     v = new.values[ROLL]
-    assert v.element_source(0) == sim6_scene.values[ROLL].element_source(0) and v.element_source(1) == v.element_source(0)
+    assert v.element_source(0) == sim6_scene.values[ROLL].element_source(0) and v.element_source(1) == v.element_source(
+        0
+    )
     assert v.element_source(2).tag == "identified"
     assert v.source.rank == min(v.element_source(i).rank for i in range(3)) == 1
     assert new.min_rank("physics") == 1  # the whole physics section is no stronger than its weakest value
@@ -235,6 +262,7 @@ def test_bad_restarts_are_refused(sim6_scene, kw):
 
 def fragile(limit):
     """A simulator that cannot be run above ``limit`` kg: like MuJoCo blowing up at an extreme value."""
+
     def sim(values, trial):
         if values[MASS] > limit:
             raise RuntimeError("the simulation went unstable")
@@ -289,8 +317,14 @@ def test_a_timeout_in_a_restart_still_fails_the_run(sim6_scene):
 def test_start_counts_survive_the_file_and_are_checked(sim6_scene):
     r, _ = fit(sim6_scene, sim=fragile(0.07), restarts=6)
     assert SysIdResult.from_json(r.to_json()).starts_ok == r.starts_ok
-    for edit in (lambda d: d.update(starts_ok=0), lambda d: d.update(starts_ok=99), lambda d: d.update(failures=[]),
-                 lambda d: d.update(failures="x"), lambda d: d.update(starts_ok=True), lambda d: d.update(failures=[1])):
+    for edit in (
+        lambda d: d.update(starts_ok=0),
+        lambda d: d.update(starts_ok=99),
+        lambda d: d.update(failures=[]),
+        lambda d: d.update(failures="x"),
+        lambda d: d.update(starts_ok=True),
+        lambda d: d.update(failures=[1]),
+    ):
         d = json.loads(r.to_json())
         edit(d)
         with pytest.raises(SysIdError):

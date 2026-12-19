@@ -31,8 +31,12 @@ LOOP = [m for m in MODULES if is_loop_lateness_module(m)]
 
 def test_the_known_loop_perf_modules_are_found():
     names = {m.relative_to(TESTS).as_posix() for m in LOOP}
-    assert {"station/test_station_jitter_perf.py", "rescue/test_takeover_perf.py",
-            "station/test_collect_perf.py", "station/test_agent_perf.py"} <= names
+    assert {
+        "station/test_station_jitter_perf.py",
+        "rescue/test_takeover_perf.py",
+        "station/test_collect_perf.py",
+        "station/test_agent_perf.py",
+    } <= names
 
 
 @pytest.mark.parametrize("path", LOOP, ids=lambda p: p.relative_to(TESTS).as_posix())
@@ -49,13 +53,22 @@ def test_only_loop_lateness_modules_may_retry():
 #: every test that may carry ``stop_budget_perf``, and the budget its limit protects. Adding one is a reviewed edit
 #: here: the mark is only for a latency limit tied to a control tick or to the 10 ms a stop may wait.
 STOP_BUDGET = {
-    ("conformance/policy/test_remote_policy_review_round1.py",
-     "test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop"): "a reply parse holds the GIL a stop waits on",
-    ("rescue/test_monitor_perf.py", "test_monitor_cost_per_tick_is_under_a_millisecond"): "monitor cost per control tick",
-    ("safety/test_hold_stop_latency_perf.py",
-     "test_a_stop_latches_within_its_budget_while_commands_come_back_to_back"): "a hold latches within the 10 ms",
-    ("safety/test_hold_stop_latency_perf.py",
-     "test_a_caller_that_keeps_commanding_after_the_stop_gets_nothing_to_the_arm"): "a hold latches within the 10 ms",
+    (
+        "conformance/policy/test_remote_policy_review_round1.py",
+        "test_the_largest_reply_a_client_accepts_parses_well_inside_a_stop",
+    ): "a reply parse holds the GIL a stop waits on",
+    (
+        "rescue/test_monitor_perf.py",
+        "test_monitor_cost_per_tick_is_under_a_millisecond",
+    ): "monitor cost per control tick",
+    (
+        "safety/test_hold_stop_latency_perf.py",
+        "test_a_stop_latches_within_its_budget_while_commands_come_back_to_back",
+    ): "a hold latches within the 10 ms",
+    (
+        "safety/test_hold_stop_latency_perf.py",
+        "test_a_caller_that_keeps_commanding_after_the_stop_gets_nothing_to_the_arm",
+    ): "a hold latches within the 10 ms",
 }
 
 
@@ -79,8 +92,10 @@ def test_the_stop_mark_is_on_exactly_the_listed_tests_and_only_as_a_decorator():
         found, mentions = _stop_marked(m)
         assert mentions == len(found), f"{m}: {perf_retry.STOP_MARK} used other than as a test's decorator"
         marked |= found
-    assert marked == set(STOP_BUDGET), {"unlisted": sorted(marked - set(STOP_BUDGET)),
-                                        "unmarked": sorted(set(STOP_BUDGET) - marked)}
+    assert marked == set(STOP_BUDGET), {
+        "unlisted": sorted(marked - set(STOP_BUDGET)),
+        "unmarked": sorted(set(STOP_BUDGET) - marked),
+    }
 
 
 @pytest.mark.parametrize("rel,name", sorted(STOP_BUDGET))
@@ -148,11 +163,16 @@ def test_it(ARGS):
 """
 
 
-def _run(tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, skip_on_retry=False, runner=NORMAL,
-         args=()):
+def _run(
+    tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, skip_on_retry=False, runner=NORMAL, args=()
+):
     (tmp_path / "conftest.py").write_text(CONFTEST)
-    body = (BODY.replace("MARK", f"@pytest.mark.{mark}" if mark else "").replace("FAIL_ON", str(fail_on))
-            .replace("ARGS", "broken" if setup_error else "").replace("SKIP_ON_RETRY", str(skip_on_retry)))
+    body = (
+        BODY.replace("MARK", f"@pytest.mark.{mark}" if mark else "")
+        .replace("FAIL_ON", str(fail_on))
+        .replace("ARGS", "broken" if setup_error else "")
+        .replace("SKIP_ON_RETRY", str(skip_on_retry))
+    )
     (tmp_path / "test_x.py").write_text(textwrap.dedent(body))
     (tmp_path / "calibration.json").write_text(runner)
     drop = ("CI", perf_retry.CHILD_ENV, "PYTEST_ADDOPTS", "RPLAT_PERF_LOG")
@@ -161,8 +181,14 @@ def _run(tmp_path, *, mark="loop_perf", fail_on=1, ci=True, setup_error=False, s
     env["RPLAT_TIMING_CALIBRATION"] = str(tmp_path / "calibration.json")  # this runner, whatever really runs it
     if ci:
         env["CI"] = "true"
-    r = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *args, "test_x.py"],
-                       cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", *args, "test_x.py"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     runs = (tmp_path / "runs.txt").read_text().split() if (tmp_path / "runs.txt").exists() else []
     return r, runs
 
@@ -228,7 +254,9 @@ def test_a_retry_that_skips_does_not_pass_a_failed_test(tmp_path):
 
 def test_a_retry_that_times_out_fails_and_keeps_both_streams(monkeypatch, tmp_path):
     def slow(cmd, **kw):
-        raise subprocess.TimeoutExpired(cmd, perf_retry.RETRY_TIMEOUT_S, output=b"partial-out \xff", stderr=b"partial-err")
+        raise subprocess.TimeoutExpired(
+            cmd, perf_retry.RETRY_TIMEOUT_S, output=b"partial-out \xff", stderr=b"partial-err"
+        )
 
     monkeypatch.setattr(perf_retry.subprocess, "run", slow)
     passed, out = perf_retry.run_again("tests/x.py::test_it", tmp_path)

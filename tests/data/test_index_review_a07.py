@@ -5,6 +5,7 @@ sealed tells the truth about the file (7, 9). Each test failed before its fix.
 The races are made deterministic by a hook at the exact point the review found: the other writer is started there and
 given time to finish. Before the fix it finished inside the gap; with the lock it waits and lands after.
 """
+
 import os
 import sys
 import threading
@@ -38,9 +39,12 @@ def committed_at_write(idx: Index, ep: str) -> dict:
     row = next(r for r in idx.rows("episode") if r["episode_id"] == ep)
     ses = next(r for r in idx.rows("session") if r["session_id"] == row["session_id"])
     ev = [r for r in idx.rows("event") if r["session_id"] == row["session_id"]]
-    return {"sealed": ses["sealed"], "failed": any(r["type"] == "record_failed" for r in ev),
-            "committed": "incomplete" not in row["validity_flags"] and any(
-                r["type"] == "episode_commit" and r["episode_id"] == ep for r in ev)}
+    return {
+        "sealed": ses["sealed"],
+        "failed": any(r["type"] == "record_failed" for r in ev),
+        "committed": "incomplete" not in row["validity_flags"]
+        and any(r["type"] == "episode_commit" and r["episode_id"] == ep for r in ev),
+    }
 
 
 def gap_hook(monkeypatch, other):
@@ -86,11 +90,20 @@ def test_a_label_is_checked_and_written_in_one_locked_step(tmp_path, monkeypatch
     if bad_kind == "unsealed":
         bad = Built(good.session.model_copy(update={"sealed": False}), good.episodes, good.streams, good.events)
     elif bad_kind == "uncommitted":
-        bad = Built(good.session, [e.model_copy(update={"validity_flags": ("incomplete",)}) for e in good.episodes],
-                    good.streams, [e for e in good.events if e.type != "episode_commit"])
+        bad = Built(
+            good.session,
+            [e.model_copy(update={"validity_flags": ("incomplete",)}) for e in good.episodes],
+            good.streams,
+            [e for e in good.events if e.type != "episode_commit"],
+        )
     else:
-        failure = Event(workspace_id=good.session.workspace_id, session_id=good.session.id, type="record_failed",
-                        log_time_ns=clock.t, data={"error": "disk full"})
+        failure = Event(
+            workspace_id=good.session.workspace_id,
+            session_id=good.session.id,
+            type="record_failed",
+            log_time_ns=clock.t,
+            data={"error": "disk full"},
+        )
         bad = Built(good.session, good.episodes, good.streams, [*good.events, failure])
     seen = spy_label_writes(monkeypatch, idx, ep)
     box = gap_hook(monkeypatch, lambda: Index(tmp_path / "index").publish([bad]))
@@ -205,8 +218,9 @@ def test_the_teleop_import_maps_the_commanded_action_to_the_joint_names_by_name(
     path = tmp_path / "rev.mcap"
     w = SessionWriter(path, new_meta(started_at_ns=clock.t), clock_ns=clock)
     rev = tuple(reversed(JOINTS))
-    w.add_stream(joint_topic("follower"), kind="joint_states", role="follower", names=JOINTS, nominal_hz=30.0,
-                 sensor=True)
+    w.add_stream(
+        joint_topic("follower"), kind="joint_states", role="follower", names=JOINTS, nominal_hz=30.0, sensor=True
+    )
     w.add_stream(commanded_topic("follower"), kind="action_commanded", role="follower", names=rev, nominal_hz=30.0)
     w.add_stream(applied_topic("follower"), kind="action_applied", role="follower", names=rev, nominal_hz=30.0)
     w.add_stream(control_topic("follower"), kind="control_step", role="follower", names=rev, nominal_hz=30.0)
@@ -216,8 +230,7 @@ def test_the_teleop_import_maps_the_commanded_action_to_the_joint_names_by_name(
         w.joint_states("follower", t, [1.0, 2.0, 3.0])
         w.action_commanded("follower", t, [30.0, 20.0, 10.0])  # gripper, elbow, pan: the commanded stream's order
         w.action_applied("follower", t + 1000, [30.0, 20.0, 10.0])
-        w.control_step("follower", t, i, control_source="human", takeover_phase="autonomous",
-                       applied_time_ns=t + 1000)
+        w.control_step("follower", t, i, control_source="human", takeover_phase="autonomous", applied_time_ns=t + 1000)
     w.end_episode(t_ns=clock.t)
     w.joint_states("follower", clock.tick(STEP), [1.0, 2.0, 3.0])
     w.close()
@@ -316,8 +329,9 @@ def _two_arm_session(path: Path, *, same_time: bool) -> None:
         w.joint_states(role, stamp, cmd)
         w.action_commanded(role, stamp, cmd)
         w.action_applied(role, stamp + 1000, cmd)
-        w.control_step(role, stamp, 0, control_source="human", takeover_phase="autonomous",
-                       applied_time_ns=stamp + 1000)
+        w.control_step(
+            role, stamp, 0, control_source="human", takeover_phase="autonomous", applied_time_ns=stamp + 1000
+        )
     w.end_episode(t_ns=clock.t)
     for role in ("follower", "leader"):
         w.joint_states(role, clock.tick(STEP), [0.0] * len(JOINTS))

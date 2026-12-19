@@ -19,6 +19,7 @@ What it creates in the Supabase project, and removes at the end (also when it fa
 Removal: both users through ``DELETE /auth/v1/admin/users/<id>``, the key row through the REST API; the test then
 checks both users are gone. Not proven here: that a real mail arrives (that needs a person reading the inbox).
 """
+
 import os
 import secrets
 
@@ -26,8 +27,10 @@ import pytest
 
 LIVE = os.environ.get("RPLAT_A13_LIVE") == "1"
 NEEDS = ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY")
-pytestmark = pytest.mark.skipif(not LIVE or not all(os.environ.get(k) for k in NEEDS),
-                                reason="parked: needs RPLAT_A13_LIVE=1 and the Supabase env (Chi's yes)")
+pytestmark = pytest.mark.skipif(
+    not LIVE or not all(os.environ.get(k) for k in NEEDS),
+    reason="parked: needs RPLAT_A13_LIVE=1 and the Supabase env (Chi's yes)",
+)
 
 
 @pytest.fixture
@@ -74,5 +77,6 @@ def test_access_appears_only_after_the_admin_adds_the_operator(sb, tmp_path):
     assert access.authorize(key, ws, "workspace:read").kind == "agent"
     sb.revoke(key)
     from rplat.slots import AuthError
+
     with pytest.raises(AuthError):
         sb.verify(key)

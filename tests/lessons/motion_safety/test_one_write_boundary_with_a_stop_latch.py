@@ -1,4 +1,5 @@
 """Lesson: one write boundary with a stop latch."""
+
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,8 @@ def test_a_second_write_path_fails_the_rules_check(tmp_path):
     loop.write_text("def tick(robot, policy, obs):\n    robot.act(policy.infer(obs))\n")
     subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
     assert rules_lib.motor_write_findings(tmp_path, MARKED, {}) == [
-        "rule motor-write: src/rplat/station/loop.py:2 uses act; only rplat.safety (System 0) may"]
+        "rule motor-write: src/rplat/station/loop.py:2 uses act; only rplat.safety (System 0) may"
+    ]
 
 
 def test_nothing_moves_while_latched_and_only_a_person_clears_it(system0, robot):

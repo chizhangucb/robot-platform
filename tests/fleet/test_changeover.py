@@ -1,4 +1,5 @@
 """C03 changeover: a checklist for moving a station to a new task; a skipped step blocks."""
+
 import threading
 
 import pytest
@@ -55,8 +56,12 @@ def test_a_skipped_step_blocks_the_finish_and_is_a_record_with_who_and_why(world
         c.finish(meta, WS, sid, BY)
     assert c.current(meta, WS, sid).state == "open"  # the refusal wrote nothing
     exc = meta.get(CheckException, co.exception_ids[0])
-    assert (exc.check, exc.skipped_by, exc.reason, exc.station_id) == (f"changeover:{STEPS[1]}", OTHER,
-                                                                        "fixture stuck", sid)
+    assert (exc.check, exc.skipped_by, exc.reason, exc.station_id) == (
+        f"changeover:{STEPS[1]}",
+        OTHER,
+        "fixture stuck",
+        sid,
+    )
     assert exc.excludes_from_clean_comparisons
     # the line may not run either
     assert "skipped steps block it" in c.gate_problems(meta, WS, sid, b)[0]
@@ -133,8 +138,12 @@ def test_one_open_changeover_per_station(world):
 
 def test_nothing_to_do_without_an_open_changeover(world):
     meta, sid, a, b = world
-    for call in (lambda: c.mark_done(meta, WS, sid, STEPS[0], BY), lambda: c.finish(meta, WS, sid, BY),
-                 lambda: c.skip(meta, WS, sid, STEPS[0], BY, "x"), lambda: c.cancel(meta, WS, sid, BY, "x")):
+    for call in (
+        lambda: c.mark_done(meta, WS, sid, STEPS[0], BY),
+        lambda: c.finish(meta, WS, sid, BY),
+        lambda: c.skip(meta, WS, sid, STEPS[0], BY, "x"),
+        lambda: c.cancel(meta, WS, sid, BY, "x"),
+    ):
         with pytest.raises(c.ChangeoverRefused, match="no open changeover"):
             call()
 
@@ -160,8 +169,14 @@ def test_a_broken_record_blocks_and_is_never_skipped(world):
     walk(meta, sid)
     c.finish(meta, WS, sid, BY)
     # an event out of sequence (a lost or duplicated write)
-    meta.put(Event(workspace_id=WS, station_id=sid, type=c.STEP,
-                   data={"changeover_id": co.id, "seq": 99, "step": STEPS[0], "state": "done", "by": BY}))
+    meta.put(
+        Event(
+            workspace_id=WS,
+            station_id=sid,
+            type=c.STEP,
+            data={"changeover_id": co.id, "seq": 99, "step": STEPS[0], "state": "done", "by": BY},
+        )
+    )
     assert "record is broken" in c.gate_problems(meta, WS, sid, b)[0]
     with pytest.raises(c.ChangeoverRefused, match="record is broken"):
         c.current(meta, WS, sid)
@@ -169,8 +184,14 @@ def test_a_broken_record_blocks_and_is_never_skipped(world):
 
 def test_an_event_for_an_unknown_changeover_blocks(world):
     meta, sid, a, b = world
-    meta.put(Event(workspace_id=WS, station_id=sid, type=c.FINISHED,
-                   data={"changeover_id": new_id("ev"), "seq": 1, "by": BY, "station_seq": 0}))
+    meta.put(
+        Event(
+            workspace_id=WS,
+            station_id=sid,
+            type=c.FINISHED,
+            data={"changeover_id": new_id("ev"), "seq": 1, "by": BY, "station_seq": 0},
+        )
+    )
     assert "has no start" in c.gate_problems(meta, WS, sid, b)[0]
 
 
@@ -182,9 +203,21 @@ def test_station_event_numbers_with_a_gap_or_a_repeat_block(world, nums):
     assert first and first[0].id == co.id
     ev = meta.get(Event, co.id)
     meta.put(ev.model_copy(update={"data": {**dict(ev.data), "station_seq": nums[0]}}))
-    meta.put(Event(workspace_id=WS, station_id=sid, type=c.STEP,
-                   data={"changeover_id": co.id, "seq": 1, "step": STEPS[0], "state": "done", "by": BY,
-                         "station_seq": nums[1]}))
+    meta.put(
+        Event(
+            workspace_id=WS,
+            station_id=sid,
+            type=c.STEP,
+            data={
+                "changeover_id": co.id,
+                "seq": 1,
+                "step": STEPS[0],
+                "state": "done",
+                "by": BY,
+                "station_seq": nums[1],
+            },
+        )
+    )
     assert "record is broken" in c.gate_problems(meta, WS, sid, b)[0]
 
 
@@ -208,8 +241,17 @@ def test_another_workspace_is_not_seen(world):
     assert c.current(meta, "ws_000000000000000b", sid) is None
 
 
-@pytest.mark.parametrize("bad", [[], [{"name": "a"}], [{"name": "A b", "asks": "x"}], [{"name": "a", "asks": " "}],
-                                 [{"name": "a", "asks": "x"}, {"name": "a", "asks": "y"}], "a"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [],
+        [{"name": "a"}],
+        [{"name": "A b", "asks": "x"}],
+        [{"name": "a", "asks": " "}],
+        [{"name": "a", "asks": "x"}, {"name": "a", "asks": "y"}],
+        "a",
+    ],
+)
 def test_a_bad_checklist_is_refused(world, bad):
     meta, sid, a, b = world
     with pytest.raises(c.ChangeoverRefused):
@@ -300,9 +342,11 @@ def test_two_people_at_once_cannot_both_act_on_one_state(world, second):
         except c.ChangeoverRefused as e:
             results[name] = e
 
-    calls = {"skip": lambda: c.skip(g, WS, sid, STEPS[0], OTHER, "late", lock=lock),
-             "finish": lambda: c.finish(g, WS, sid, OTHER, lock=lock),
-             "start": lambda: c.start(g, WS, sid, a, OTHER, lock=lock)}
+    calls = {
+        "skip": lambda: c.skip(g, WS, sid, STEPS[0], OTHER, "late", lock=lock),
+        "finish": lambda: c.finish(g, WS, sid, OTHER, lock=lock),
+        "start": lambda: c.start(g, WS, sid, a, OTHER, lock=lock),
+    }
     ta = threading.Thread(target=run, name="A", args=("A", lambda: c.finish(g, WS, sid, BY, lock=lock)))
     tb = threading.Thread(target=run, name="B", args=("B", calls[second]))
     ta.start()
@@ -322,8 +366,9 @@ def test_two_people_at_once_cannot_both_act_on_one_state(world, second):
     assert meta.all(CheckException) == []
 
 
-@pytest.mark.parametrize("first,second", [("finish", "start"), ("cancel", "start"), ("done", "cancel"),
-                                          ("skip", "cancel")])
+@pytest.mark.parametrize(
+    "first,second", [("finish", "start"), ("cancel", "start"), ("done", "cancel"), ("skip", "cancel")]
+)
 def test_the_result_is_the_changeover_this_call_changed(world, first, second):
     """Deterministic interleaving: B acts right after A lets the lock go. A's result is still the changeover A changed
     (read back under the lock), never B's new one, and A never reports a refusal for a write that landed."""
@@ -333,11 +378,13 @@ def test_the_result_is_the_changeover_this_call_changed(world, first, second):
     co = c.start(g, WS, sid, b, BY, lock=lock)
     if first == "finish":
         walk(g, sid)
-    ops = {"finish": lambda: c.finish(g, WS, sid, BY, lock=lock),
-           "cancel": lambda: c.cancel(g, WS, sid, BY, "wrong part", lock=lock),
-           "done": lambda: c.mark_done(g, WS, sid, STEPS[0], BY, lock=lock),
-           "skip": lambda: c.skip(g, WS, sid, STEPS[0], BY, "jammed", lock=lock),
-           "start": lambda: c.start(g, WS, sid, a, OTHER, lock=lock)}
+    ops = {
+        "finish": lambda: c.finish(g, WS, sid, BY, lock=lock),
+        "cancel": lambda: c.cancel(g, WS, sid, BY, "wrong part", lock=lock),
+        "done": lambda: c.mark_done(g, WS, sid, STEPS[0], BY, lock=lock),
+        "skip": lambda: c.skip(g, WS, sid, STEPS[0], BY, "jammed", lock=lock),
+        "start": lambda: c.start(g, WS, sid, a, OTHER, lock=lock),
+    }
     results: dict[str, object] = {}
 
     def run():

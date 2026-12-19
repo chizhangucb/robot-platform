@@ -5,6 +5,7 @@ any record that depends on one (one enforcement point for every writer). Retenti
 shares a blob key with one it deletes. Readers refuse a revision that reads a session being deleted. A deleting
 event left behind by a crash is resolved by the next run. Each test here failed on c91c31d.
 """
+
 import threading
 import time
 
@@ -39,8 +40,9 @@ def session_of(world, name, n=1):
 def revision_of(world, ids):
     rid, did = new_id("ds"), new_id("drv")
     drv = Derivation(id=did, workspace_id=world.ws, operation="select", source_ids=tuple(ids), output_id=rid)
-    rev = DatasetRevision(id=rid, workspace_id=world.ws, name="new", task_id=world.task, episode_ids=tuple(ids),
-                          derivation_id=did)
+    rev = DatasetRevision(
+        id=rid, workspace_id=world.ws, name="new", task_id=world.task, episode_ids=tuple(ids), derivation_id=did
+    )
     return rev, drv
 
 
@@ -51,8 +53,7 @@ def verdict(plan, sid):
 # ---------------------------------------------------------------- P1-a: shared keys
 
 
-def test_a_shared_key_is_kept_when_a_session_sharing_it_gains_a_dependent_after_the_plan(world, tmp_path,
-                                                                                       monkeypatch):
+def test_a_shared_key_is_kept_when_a_session_sharing_it_gains_a_dependent_after_the_plan(world, tmp_path, monkeypatch):
     """Sessions A and B share one blob key. After the plan, a revision protects B. Deleting A must not delete the
     key: the recheck covers every session holding it, and the whole group is cancelled."""
     ids = []
@@ -110,8 +111,15 @@ def test_a_shared_key_is_deleted_only_when_every_holder_is_marked_deleting(world
 def test_a_trial_written_during_the_delete_is_refused_by_the_meta_store(world, monkeypatch):
     """Probe: a trial written after the final recheck used to be stored, and then its raw data was deleted."""
     ses, ids = session_of(world, "t")
-    trial = Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                  station_id=ses.station_id, episode_id=ids[0], success=True)
+    trial = Trial(
+        workspace_id=ses.workspace_id,
+        plan_id=new_id("tp"),
+        index=0,
+        checkpoint_id=new_id("ck"),
+        station_id=ses.station_id,
+        episode_id=ids[0],
+        success=True,
+    )
     refused = []
     delete = world.ds.blob.delete
 
@@ -151,8 +159,15 @@ def test_a_trial_written_while_the_fence_commits_is_refused_across_store_instanc
     t = threading.Thread(target=lambda: retention._mark(world.ds, ses, (ses.raw_log_key,), RULE, {ses.id}, lease))
     t.start()
     assert inside.wait(5)
-    trial = Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                  station_id=ses.station_id, episode_id=ids[0], success=True)
+    trial = Trial(
+        workspace_id=ses.workspace_id,
+        plan_id=new_id("tp"),
+        index=0,
+        checkpoint_id=new_id("ck"),
+        station_id=ses.station_id,
+        episode_id=ids[0],
+        success=True,
+    )
     out = []
     w = threading.Thread(target=lambda: out.append(_try_put(other, trial)))
     w.start()
@@ -176,8 +191,15 @@ def _try_put(store, rec):
 def test_a_dependent_stored_before_the_fence_is_seen_by_the_recheck(world, monkeypatch):
     ses, ids = session_of(world, "y")
     real = retention._mark
-    trial = Trial(workspace_id=ses.workspace_id, plan_id=new_id("tp"), index=0, checkpoint_id=new_id("ck"),
-                  station_id=ses.station_id, episode_id=ids[0], success=True)
+    trial = Trial(
+        workspace_id=ses.workspace_id,
+        plan_id=new_id("tp"),
+        index=0,
+        checkpoint_id=new_id("ck"),
+        station_id=ses.station_id,
+        episode_id=ids[0],
+        success=True,
+    )
 
     def trial_then_mark(*a, **k):
         world.ds.meta.put(trial)  # lands after the plan, just before the fence
@@ -228,8 +250,11 @@ def test_every_reader_refuses_a_revision_that_reads_a_session_being_deleted(worl
     allow(world, ids)
     rev = world.revise([{"step": "curate"}]).revision
     world.ds.meta.put(Event(workspace_id=ses.workspace_id, type=state, session_id=ses.id))
-    for read in (lambda: training_view(world.ds, rev), lambda: check_revision(world.ds, rev),
-                 lambda: store_stats(world.ds, rev)):
+    for read in (
+        lambda: training_view(world.ds, rev),
+        lambda: check_revision(world.ds, rev),
+        lambda: store_stats(world.ds, rev),
+    ):
         with pytest.raises(RevisionRefused, match="being deleted by retention"):
             read()
     with pytest.raises(ExportRefused, match="being deleted by retention"):
@@ -244,8 +269,11 @@ def test_recovery_aborts_an_interrupted_delete_when_dependents_now_exist(world):
     ses, ids = session_of(world, "c")
     rev, drv = revision_of(world, ids)
     record_revision(world.ds, rev, drv)
-    world.ds.meta.put(Event(workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id,
-                            data={"keys": [ses.raw_log_key]}))  # its run died: no process named
+    world.ds.meta.put(
+        Event(
+            workspace_id=ses.workspace_id, type=retention.DELETING, session_id=ses.id, data={"keys": [ses.raw_log_key]}
+        )
+    )  # its run died: no process named
     result = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [v.reason for v in result.recovered] == ["has_dependents"]
     assert verdict(result, ses.id).reason == "has_dependents"
@@ -263,8 +291,9 @@ def test_recovery_finishes_an_interrupted_delete_with_no_dependents(world):
     result = retention.apply(world.ds, RULE, now_ns=NOW)
     assert [(v.session_id, v.reason) for v in result.recovered] == [(ses.id, "deleted")]
     assert not world.ds.blob.exists(ses.raw_log_key)
-    assert [e.type for e in world.ds.meta.find(Event, session_id=ses.id)
-            if e.type.startswith("raw_session")] == [retention.DELETED]
+    assert [e.type for e in world.ds.meta.find(Event, session_id=ses.id) if e.type.startswith("raw_session")] == [
+        retention.DELETED
+    ]
 
 
 def test_a_crash_in_the_blob_delete_is_finished_by_the_next_run(world, monkeypatch):
@@ -296,8 +325,9 @@ def test_a_deleting_event_of_a_live_run_is_left_alone(world):
 def test_an_export_naming_a_session_no_store_holds_keeps_the_workspace(world):
     ses, ids = session_of(world, "g", n=2)
     other, _ = session_of(world, "h")
-    world.ds.meta.put(Event(workspace_id=world.ws, type="dataset_exported",
-                            data={"session_ids": [ses.id, new_id("ses")]}))
+    world.ds.meta.put(
+        Event(workspace_id=world.ws, type="dataset_exported", data={"session_ids": [ses.id, new_id("ses")]})
+    )
     result = retention.apply(world.ds, RULE, now_ns=NOW)
     assert all(v.keep for v in result.verdicts), result.render()
     assert verdict(result, other.id).reason == retention.UNRESOLVED

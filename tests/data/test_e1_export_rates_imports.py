@@ -12,6 +12,7 @@ at all. ``--fps 30`` now takes a stated rate within 0.2 percent of 30 and record
 automatic rate is still exact, and its refusal names the ``--fps`` that takes it. The drift check is unchanged.
 
 Every test here fails on main (origin/main 6689196)."""
+
 import json
 
 import numpy as np
@@ -121,6 +122,7 @@ def test_captured_data_still_needs_the_applied_action(world, tmp_path):
 def test_another_importer_or_none_named_never_gets_the_stand_in(world, tmp_path, importer):
     """A session copied through the sink by any other source (rollout, watch), or whose import event names no
     importer, has no applied action either: refused, never read as a LeRobot import."""
+
     def prov(p):
         p = dict(p)
         p.pop("importer")
@@ -132,8 +134,11 @@ def test_another_importer_or_none_named_never_gets_the_stand_in(world, tmp_path,
     with pytest.raises(ExportRefused, match="have no applied action") as e:
         export_revision(world.ds, rev_of(world), "lerobot", tmp_path / "out")
     named = importer.strip() if importer else None
-    assert (f"its session was imported by {named}, whose data may not use the commanded action" if named else
-            "only a LeRobot import, which records no applied action") in str(e.value)
+    assert (
+        f"its session was imported by {named}, whose data may not use the commanded action"
+        if named
+        else "only a LeRobot import, which records no applied action"
+    ) in str(e.value)
     assert not (tmp_path / "out").exists()
 
 
@@ -158,9 +163,16 @@ def _imported_session(path, *, skip, importer="lerobot_import", pause=()):
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm(ARM, JOINTS, 30.0)
     ep = new_id("ep")
-    w.event("source_import", {"provenance": "path:/x@content-sha256:ab", "license": "mit", "importer": importer,
-                              "episodes": [{"episode_id": ep, "task": "", "rights": {"license": "mit"}}]},
-            t_ns=clock.t)
+    w.event(
+        "source_import",
+        {
+            "provenance": "path:/x@content-sha256:ab",
+            "license": "mit",
+            "importer": importer,
+            "episodes": [{"episode_id": ep, "task": "", "rights": {"license": "mit"}}],
+        },
+        t_ns=clock.t,
+    )
     w.begin_episode(ep, t_ns=clock.t, source="real")
     for i in range(12):
         t = clock.tick(HZ30)
@@ -169,8 +181,14 @@ def _imported_session(path, *, skip, importer="lerobot_import", pause=()):
         w.action_commanded(ARM, t, [p + 0.01 for p in pos])
         if i not in skip:
             w.action_applied(ARM, t + 1000, pos)
-        w.control_step(ARM, t, i, control_source="human", takeover_phase="pause" if i in pause else "autonomous",
-                       applied_time_ns=None if i in skip else t + 1000)
+        w.control_step(
+            ARM,
+            t,
+            i,
+            control_source="human",
+            takeover_phase="pause" if i in pause else "autonomous",
+            applied_time_ns=None if i in skip else t + 1000,
+        )
     w.end_episode(t_ns=clock.t)
     w.close()
     return ep
@@ -187,8 +205,11 @@ def test_an_import_with_applied_actions_exports_them_and_a_partial_one_is_refuse
     allow(world, [ep], license="mit")
     rev = rev_of(world)
     if action is None:
-        with pytest.raises(ExportRefused, match=r"2 step\(s\) of arm follower have no applied action .* but 10 "
-                                                r"step\(s\) do have one"):
+        with pytest.raises(
+            ExportRefused,
+            match=r"2 step\(s\) of arm follower have no applied action .* but 10 "
+            r"step\(s\) do have one",
+        ):
             export_revision(world.ds, rev, "lerobot", tmp_path / "out")
         assert not (tmp_path / "out").exists()
         return
@@ -210,8 +231,11 @@ def test_an_applied_action_on_a_filtered_step_refuses_the_stand_in(world, tmp_pa
     allow(world, [ep], license="mit")
     rev = rev_of(world)
     assert all(f.applied is None for f in training_view(world.ds, rev).frames())  # the view sees none of it
-    with pytest.raises(ExportRefused, match=r"11 step\(s\) of arm follower have no applied action \(first: step 1\): "
-                                            r"it was imported by lerobot_import, but 1 step\(s\) do have one"):
+    with pytest.raises(
+        ExportRefused,
+        match=r"11 step\(s\) of arm follower have no applied action \(first: step 1\): "
+        r"it was imported by lerobot_import, but 1 step\(s\) do have one",
+    ):
         export_revision(world.ds, rev, fmt, tmp_path / "out")
     assert not (tmp_path / "out").exists()
 
@@ -257,8 +281,9 @@ def test_the_import_command_records_a_task_a_recipe_picks_the_episodes_with(tmp_
     assert code == 0 and f"task {got['task_id']} (pick the cube)" in text and "rate 29.97 Hz" in text
     sessions = [s["session_id"] for s in got["sessions"]]
     recipe = tmp_path / "r.yaml"
-    recipe.write_text(json.dumps({"name": "imp", "task": got["task_id"], "sessions": sessions,
-                                  "steps": [{"step": "curate"}]}))
+    recipe.write_text(
+        json.dumps({"name": "imp", "task": got["task_id"], "sessions": sessions, "steps": [{"step": "curate"}]})
+    )
     code, out = run("--json", "data", "revise", "--recipe", str(recipe))
     assert code == 0, out
     assert json.loads(out)["train"] == 2
@@ -277,7 +302,7 @@ def test_a_29_97_hz_recording_exports_at_fps_30_with_its_stated_rate_recorded(wo
     m = manifest(tmp_path / "out")
     assert m["fps"] == 30 and m["recorded_rates_hz"] == [29.97] and "0.2%" in m["rate"]
     assert [e["recorded_hz"] for e in m["episodes"]] == [29.97, 29.97]
-    meta = (tmp_path / "out" / ("rlds_features.json" if fmt == "rlds" else "meta/info.json"))
+    meta = tmp_path / "out" / ("rlds_features.json" if fmt == "rlds" else "meta/info.json")
     assert json.loads(meta.read_text())["recorded_rates_hz"] == [29.97]
     if fmt == "lerobot":
         eps = read_parquet(next((tmp_path / "out/meta/episodes").rglob("*.parquet")))
@@ -294,11 +319,24 @@ def test_the_automatic_rate_stays_exact_and_names_the_fps_that_takes_it(world, t
     assert "pass --fps 30" in msg and not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize(("hz", "fps", "ok"), [
-    (29.95, 30, True), (30.05, 30, True), (29.94, 30, True), (30.06, 30, True), (29.93, 30, False),
-    (30.1, 30, False), (31.0, 30, False),
-    # exactly 0.2 percent off is taken, though the float distance reads a hair over it (Grok pass)
-    (49.9, 50, True), (50.1, 50, True), (24.95, 25, True), (99.8, 100, True), (49.89, 50, False)])
+@pytest.mark.parametrize(
+    ("hz", "fps", "ok"),
+    [
+        (29.95, 30, True),
+        (30.05, 30, True),
+        (29.94, 30, True),
+        (30.06, 30, True),
+        (29.93, 30, False),
+        (30.1, 30, False),
+        (31.0, 30, False),
+        # exactly 0.2 percent off is taken, though the float distance reads a hair over it (Grok pass)
+        (49.9, 50, True),
+        (50.1, 50, True),
+        (24.95, 25, True),
+        (99.8, 100, True),
+        (49.89, 50, False),
+    ],
+)
 def test_only_rates_within_the_stated_tolerance_are_taken(world, tmp_path, hz, fps, ok):
     from rplat.data.export import base
 
@@ -362,10 +400,17 @@ def test_a_feature_stating_another_fps_than_info_json_is_refused(tmp_path):
         LeRobotImport(root)
 
 
-@pytest.mark.parametrize(("key", "value", "match"), [
-    ("recorded_rates_hz", [], "recorded_rates_hz"), ("recorded_rates_hz", ["29.97"], "recorded_rates_hz"),
-    ("recorded_rates_hz", [float("nan")], "recorded_rates_hz"), ("recorded_rates_hz", 29.97, "recorded_rates_hz"),
-    ("action_source", "applied ", "action_source"), ("action_source", None, "action_source")])
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [
+        ("recorded_rates_hz", [], "recorded_rates_hz"),
+        ("recorded_rates_hz", ["29.97"], "recorded_rates_hz"),
+        ("recorded_rates_hz", [float("nan")], "recorded_rates_hz"),
+        ("recorded_rates_hz", 29.97, "recorded_rates_hz"),
+        ("action_source", "applied ", "action_source"),
+        ("action_source", None, "action_source"),
+    ],
+)
 def test_a_rate_or_action_marker_that_cannot_be_read_refuses_the_import(tmp_path, key, value, match):
     root = write_dataset(tmp_path / "ds", video=False)
     edit_info(root, lambda d: d.update({key: value}))
@@ -401,8 +446,9 @@ def _reimport(world2, out, **kw):
     the rate ``rates_hz`` gives its episode. Returns the importer and the episode ids."""
     src = LeRobotImport(out, units="radians", **kw)
     target = Target(world2.ws or new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, world2.home / "raw")
-    written = write_sessions(src.episodes(10**6), target, src.provenance(), nominal_hz=src.fps,
-                             episode_hz=src.rates_hz(10**6))
+    written = write_sessions(
+        src.episodes(10**6), target, src.provenance(), nominal_hz=src.fps, episode_hz=src.rates_hz(10**6)
+    )
     assert all(r.gate_passed for r in index_and_gate_all(written, world2.index))
     for w in written:
         world2.ds.paths[w.session_id] = w.path
@@ -461,14 +507,21 @@ def test_a_mixed_rate_export_reimports_each_episode_at_its_own_rate(world, tmp_p
     b = world.add([EpSpec(lead=2, move=16, trail=2)], step_ns=HZ30, hz=30.0)
     allow(world, a + b)
     out = tmp_path / "out"
-    export_revision(world.ds, rev_of(world), "lerobot", out, fps=30, )
+    export_revision(
+        world.ds,
+        rev_of(world),
+        "lerobot",
+        out,
+        fps=30,
+    )
     want = {x["episode_index"]: x["recorded_hz"] for x in manifest(out)["episodes"]}
     src = LeRobotImport(out, units="radians")
     assert src.rates_hz(10) == [want[0], want[1]] and sorted(want.values()) == [29.97, 30.0]
     target = Target(new_id("ws"), new_id("sta"), new_id("snap"), "ab" * 32, tmp_path / "raw")
     with pytest.raises(SinkRefused, match=r"the episodes state the rates \[29\.97, 30\.0\] Hz, and one session"):
-        write_sessions(src.episodes(10), target, src.provenance(), nominal_hz=src.fps, group="dataset",
-                       episode_hz=src.rates_hz(10))
+        write_sessions(
+            src.episodes(10), target, src.provenance(), nominal_hz=src.fps, group="dataset", episode_hz=src.rates_hz(10)
+        )
     assert not list((tmp_path / "raw").glob("*.mcap"))
 
 
@@ -485,8 +538,11 @@ def _rehash(out):
     import hashlib
 
     m = manifest(out)
-    m["files"] = {p.relative_to(out).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                  for p in sorted(out.rglob("*")) if p.is_file() and p.name != "rplat_export.json"}
+    m["files"] = {
+        p.relative_to(out).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(out.rglob("*"))
+        if p.is_file() and p.name != "rplat_export.json"
+    }
     (out / "rplat_export.json").write_text(json.dumps(m))
 
 
@@ -499,20 +555,32 @@ def _edit_episodes_table(out, fn):
     pq.write_table(pa.table(d), path)
 
 
-@pytest.mark.parametrize("case", ["no_side_table", "no_episode_rates", "episode_table_disagrees",
-                                  "info_disagrees", "side_table_short", "side_table_float", "bad_rate"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_side_table",
+        "no_episode_rates",
+        "episode_table_disagrees",
+        "info_disagrees",
+        "side_table_short",
+        "side_table_float",
+        "bad_rate",
+    ],
+)
 def test_a_reimport_that_cannot_state_its_real_timing_is_refused(world, tmp_path, case):
     """Never invent timing: an export that says its episodes were recorded at 29.97 Hz but cannot say when each
     frame was, or which episode is at which rate, or whose places disagree, is refused by name. Red on 83ca312 (each
     imported at 30 Hz with frame_index / 30 times, a warning at most)."""
     out = _export_29_97(world, tmp_path)
-    match = {"no_side_table": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
-             "no_episode_rates": "no per-episode file states each episode's recorded_hz",
-             "episode_table_disagrees": "says recorded_hz 29.97, .* says 29.98|says recorded_hz 29.98, .* says 29.97",
-             "info_disagrees": r"recorded_rates_hz \[29\.9\] is not the episodes' recorded_hz \[29\.97\]",
-             "side_table_short": "39 capture times",
-             "side_table_float": "rplat_frames.parquet has missing .* or ones that are not whole numbers",
-             "bad_rate": "states recorded_hz None, not a rate above 0"}[case]
+    match = {
+        "no_side_table": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
+        "no_episode_rates": "no per-episode file states each episode's recorded_hz",
+        "episode_table_disagrees": "says recorded_hz 29.97, .* says 29.98|says recorded_hz 29.98, .* says 29.97",
+        "info_disagrees": r"recorded_rates_hz \[29\.9\] is not the episodes' recorded_hz \[29\.97\]",
+        "side_table_short": "39 capture times",
+        "side_table_float": "rplat_frames.parquet has missing .* or ones that are not whole numbers",
+        "bad_rate": "states recorded_hz None, not a rate above 0",
+    }[case]
     if case == "no_side_table":
         (out / "meta/rplat_frames.parquet").unlink()
     elif case == "no_episode_rates":
@@ -534,8 +602,12 @@ def test_a_reimport_that_cannot_state_its_real_timing_is_refused(world, tmp_path
 
         side = out / "meta/rplat_frames.parquet"
         t = pq.read_table(side)
-        pq.write_table(t.set_column(t.column_names.index("time_ns"), "time_ns",
-                                    pa.array(np.array(t["time_ns"].to_pylist(), np.float64))), side)
+        pq.write_table(
+            t.set_column(
+                t.column_names.index("time_ns"), "time_ns", pa.array(np.array(t["time_ns"].to_pylist(), np.float64))
+            ),
+            side,
+        )
     else:
         _edit_episodes_table(out, lambda d: d.update(recorded_hz=[None] * len(d["recorded_hz"])))
     _rehash(out)  # round 2: past the manifest's sha256, to the check each case is about
@@ -554,16 +626,27 @@ def test_a_gr00t_reimport_whose_capture_times_cannot_be_read_is_refused(world, t
         if case == "removed":
             t = t.drop_columns(["capture_time_ns"])
         elif case == "float":
-            t = t.set_column(t.column_names.index("capture_time_ns"), "capture_time_ns",
-                             pa.array([float("nan")] * len(t)))
+            t = t.set_column(
+                t.column_names.index("capture_time_ns"), "capture_time_ns", pa.array([float("nan")] * len(t))
+            )
         pq.write_table(t, path)
     if case == "both":
-        pq.write_table(pa.table({"episode_index": pa.array([0], pa.int64()), "frame_index": pa.array([0], pa.int64()),
-                                 "time_ns": pa.array([0], pa.int64())}), out / "meta/rplat_frames.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "episode_index": pa.array([0], pa.int64()),
+                    "frame_index": pa.array([0], pa.int64()),
+                    "time_ns": pa.array([0], pa.int64()),
+                }
+            ),
+            out / "meta/rplat_frames.parquet",
+        )
     _rehash(out)  # round 2: past the manifest's sha256, to the check each case is about
-    match = {"removed": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
-             "float": "capture_time_ns has missing capture times, or ones that are not whole nanoseconds",
-             "both": "both its capture_time_ns column and meta/rplat_frames.parquet"}[case]
+    match = {
+        "removed": "neither a capture_time_ns column nor meta/rplat_frames.parquet",
+        "float": "capture_time_ns has missing capture times, or ones that are not whole nanoseconds",
+        "both": "both its capture_time_ns column and meta/rplat_frames.parquet",
+    }[case]
     with pytest.raises(ImportRefused, match=match):
         list(LeRobotImport(out, units="radians").episodes(10))
 
@@ -582,8 +665,9 @@ def test_a_plain_lerobot_dataset_keeps_todays_timing(tmp_path):
 
 
 @pytest.mark.parametrize("fmt", ["lerobot", "gr00t"])
-def test_the_import_command_states_each_recorded_rate_and_refuses_one_session_over_two(world, tmp_path, monkeypatch,
-                                                                                         fmt):
+def test_the_import_command_states_each_recorded_rate_and_refuses_one_session_over_two(
+    world, tmp_path, monkeypatch, fmt
+):
     """By CLI (cli/import_.py stated info.json's fps for every session on 83ca312): the re-import of a 29.97 Hz
     export at --fps 30 prints and states 29.97 Hz; a mixed-rate export with --group dataset is refused, nothing
     written."""
@@ -643,8 +727,12 @@ def exports(tmp_path_factory):
     Hz and a 30 Hz recording at --fps 30 (an episode each, 20 frames)."""
     base = tmp_path_factory.mktemp("e1r2")
     out = {}
-    for name, fmt, hz, fps in (("lerobot", "lerobot", 29.97, 30), ("gr00t", "gr00t", 29.97, 30),
-                               ("other30", "lerobot", 30.0, 30), ("other24", "lerobot", 23.976, 24)):
+    for name, fmt, hz, fps in (
+        ("lerobot", "lerobot", 29.97, 30),
+        ("gr00t", "gr00t", 29.97, 30),
+        ("other30", "lerobot", 30.0, 30),
+        ("other24", "lerobot", 23.976, 24),
+    ):
         w = World(base / f"w-{name}")
         imported(w, base / name, fps=hz, frames=40)
         out[name] = base / name / "out"
@@ -673,11 +761,14 @@ def _side(fn):
         fn(rows)
         typed = all(not isinstance(v, float) for v in rows["time_ns"])
         pq.write_table(pa.Table.from_pydict(rows, schema=t.schema if typed else None), d / SIDE)
+
     return edit
 
 
 def _ix(t, ep, fr=None):
-    return [i for i, (e, f) in enumerate(zip(t["episode_index"], t["frame_index"])) if e == ep and (fr is None or f == fr)]
+    return [
+        i for i, (e, f) in enumerate(zip(t["episode_index"], t["frame_index"])) if e == ep and (fr is None or f == fr)
+    ]
 
 
 def _rows(t, keep):
@@ -761,6 +852,7 @@ def _json(rel, fn):
             j = json.loads(p.read_text())
             fn(j)
             p.write_text(json.dumps(j))
+
     return edit
 
 
@@ -772,6 +864,7 @@ def _all(*edits):
     def edit(d):
         for e in edits:
             e(d)
+
     return edit
 
 
@@ -779,6 +872,7 @@ def _man_hz(v, *ks):
     def fn(j):
         for k in ks:
             j["episodes"][k]["recorded_hz"] = v
+
     return fn
 
 
@@ -799,12 +893,14 @@ def _data(fn):
         t = pq.read_table(p).to_pydict()
         fn(t)
         pq.write_table(pa.Table.from_pydict(t), p)
+
     return edit
 
 
 def _cap(fn):
     def edit(t):
         fn(t["capture_time_ns"])
+
     return edit
 
 
@@ -834,6 +930,7 @@ def _copy_side(src):
         import shutil
 
         shutil.copy(src / SIDE, d / SIDE)
+
     return edit
 
 
@@ -852,43 +949,86 @@ TAMPER = {  # case: (export, edit, what the refusal names); every one refused, a
     "L11_extra_episode": ("lerobot", _side(_extra_ep), f"{SIDE}: {SHA}"),  # a8f5f9f: accepted (ignored)
     "L12_float_ns": ("lerobot", _side(_float_ns), f"{SIDE}: {SHA}"),
     "L13_nan_ns": ("lerobot", _side(_nan_ns), f"{SIDE}: {SHA}"),
-    "L14_delete_side": ("lerobot", lambda d: (d / SIDE).unlink(),
-                        f"{SIDE} is listed in rplat_export.json and carries timing or rates, but is not in the dataset"),
+    "L14_delete_side": (
+        "lerobot",
+        lambda d: (d / SIDE).unlink(),
+        f"{SIDE} is listed in rplat_export.json and carries timing or rates, but is not in the dataset",
+    ),
     "L15_swap_side_other_export_30": ("lerobot", "other30", f"{SIDE}: {SHA}"),  # a8f5f9f: accepted, 30 Hz times
     "L16_swap_side_other_export_23_976": ("lerobot", "other24", f"{SIDE}: {SHA}"),  # a8f5f9f: accepted, 492 ms off
-    "L17_hz_ep_table_only": ("lerobot", _table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
-                             f"meta/episodes/chunk-000/file-000.parquet: {SHA}"),
-    "L18_hz_manifest_only": ("lerobot", _json("rplat_export.json", _man_hz(25.0, 0)),
-                             "says recorded_hz 29.97, rplat_export.json says 25"),
-    "L19_hz_all_places_25": ("lerobot", _all(_table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
-                                             _json("rplat_export.json", _man_hz(25.0, 0)), _info_rates([25.0, 29.97])),
-                             f"meta/info.json: {SHA}"),  # a8f5f9f: accepted, a session stating 25 Hz
-    "L20_hz_all_places_30": ("lerobot", _all(_table(lambda t: t.update(recorded_hz=[30.0, 30.0])),
-                                             _json("rplat_export.json", _man_hz(30.0, 0, 1)), _info_rates([30.0])),
-                             f"meta/info.json: {SHA}"),  # a8f5f9f: accepted, sessions stating 30 Hz
-    "L21_strip_hz_keep_info": ("lerobot", _all(_table(lambda t: t.pop("recorded_hz")),
-                                               _json("rplat_export.json", _strip_man)),
-                               f"meta/episodes/chunk-000/file-000.parquet: {SHA}"),
-    "L22_strip_hz_and_info": ("lerobot", _all(_table(lambda t: t.pop("recorded_hz")),
-                                              _json("rplat_export.json", _strip_man), _info_rates(None)),
-                              "recorded rates stripped while capture times remain"),  # a8f5f9f: imported as plain
-    "L23_delete_manifest": ("lerobot", lambda d: (d / "rplat_export.json").unlink(),
-                            "rplat_export.json is missing or cannot be read"),  # a8f5f9f: accepted, unverified
+    "L17_hz_ep_table_only": (
+        "lerobot",
+        _table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
+        f"meta/episodes/chunk-000/file-000.parquet: {SHA}",
+    ),
+    "L18_hz_manifest_only": (
+        "lerobot",
+        _json("rplat_export.json", _man_hz(25.0, 0)),
+        "says recorded_hz 29.97, rplat_export.json says 25",
+    ),
+    "L19_hz_all_places_25": (
+        "lerobot",
+        _all(
+            _table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
+            _json("rplat_export.json", _man_hz(25.0, 0)),
+            _info_rates([25.0, 29.97]),
+        ),
+        f"meta/info.json: {SHA}",
+    ),  # a8f5f9f: accepted, a session stating 25 Hz
+    "L20_hz_all_places_30": (
+        "lerobot",
+        _all(
+            _table(lambda t: t.update(recorded_hz=[30.0, 30.0])),
+            _json("rplat_export.json", _man_hz(30.0, 0, 1)),
+            _info_rates([30.0]),
+        ),
+        f"meta/info.json: {SHA}",
+    ),  # a8f5f9f: accepted, sessions stating 30 Hz
+    "L21_strip_hz_keep_info": (
+        "lerobot",
+        _all(_table(lambda t: t.pop("recorded_hz")), _json("rplat_export.json", _strip_man)),
+        f"meta/episodes/chunk-000/file-000.parquet: {SHA}",
+    ),
+    "L22_strip_hz_and_info": (
+        "lerobot",
+        _all(_table(lambda t: t.pop("recorded_hz")), _json("rplat_export.json", _strip_man), _info_rates(None)),
+        "recorded rates stripped while capture times remain",
+    ),  # a8f5f9f: imported as plain
+    "L23_delete_manifest": (
+        "lerobot",
+        lambda d: (d / "rplat_export.json").unlink(),
+        "rplat_export.json is missing or cannot be read",
+    ),  # a8f5f9f: accepted, unverified
     "L24_info_rates_mismatch": ("lerobot", _info_rates([29.97, 30.0]), f"meta/info.json: {SHA}"),
     "G01_capture_not_rising": ("gr00t", _data(_cap(_swap_cap)), f"episode_000000.parquet: {SHA}"),
     "G02_capture_nan": ("gr00t", _data(_cap(_nan_cap)), f"episode_000000.parquet: {SHA}"),
     "G03_capture_null": ("gr00t", _data(_cap(_null_cap)), f"episode_000000.parquet: {SHA}"),
     "G04_capture_equal_pair": ("gr00t", _data(_cap(_equal_cap)), f"episode_000000.parquet: {SHA}"),
     "G05_capture_edit_one": ("gr00t", _data(_cap(_edit_cap)), f"episode_000000.parquet: {SHA}"),  # a8f5f9f: accepted
-    "G06_capture_drop_col_one_file": ("gr00t", _data(lambda t: t.pop("capture_time_ns")),
-                                      f"episode_000000.parquet: {SHA}"),
-    "G07_gr00t_plus_side_table": ("gr00t", "lerobot",
-                                  f"{SIDE} carries timing or rates, and rplat_export.json does not list it"),
-    "G08_hz_jsonl_only": ("gr00t", _json("meta/episodes.jsonl", lambda j: j[0].__setitem__("recorded_hz", 25.0)),
-                          f"meta/episodes.jsonl: {SHA}"),
-    "G09_strip_hz_all": ("gr00t", _all(_json("meta/episodes.jsonl", lambda j: [e.pop("recorded_hz") for e in j]),
-                                       _json("rplat_export.json", _strip_man), _info_rates(None)),
-                         "recorded rates stripped while capture times remain"),  # a8f5f9f: imported as plain
+    "G06_capture_drop_col_one_file": (
+        "gr00t",
+        _data(lambda t: t.pop("capture_time_ns")),
+        f"episode_000000.parquet: {SHA}",
+    ),
+    "G07_gr00t_plus_side_table": (
+        "gr00t",
+        "lerobot",
+        f"{SIDE} carries timing or rates, and rplat_export.json does not list it",
+    ),
+    "G08_hz_jsonl_only": (
+        "gr00t",
+        _json("meta/episodes.jsonl", lambda j: j[0].__setitem__("recorded_hz", 25.0)),
+        f"meta/episodes.jsonl: {SHA}",
+    ),
+    "G09_strip_hz_all": (
+        "gr00t",
+        _all(
+            _json("meta/episodes.jsonl", lambda j: [e.pop("recorded_hz") for e in j]),
+            _json("rplat_export.json", _strip_man),
+            _info_rates(None),
+        ),
+        "recorded rates stripped while capture times remain",
+    ),  # a8f5f9f: imported as plain
 }
 
 
@@ -928,30 +1068,56 @@ CRAFTED = {  # rule 1, check by check: the manifest rewritten to match (probe_ro
     "reversed_rows": (_side(_reverse), "episode 0 arm follower frame indexes are not 0 to 39 once each, in order"),
     "extra_episode": (_side(lambda t: _extra_ep(t, 99)), "episode 99 is not one rplat_export.json lists"),
     "missing_row": (_side(_truncate), "episode 1 has 40 frames, meta/rplat_frames.parquet 39 capture times"),
-    "wrong_episode_id": (_side(lambda t: t.update(episode_id=["ep_wrong"] * len(t["episode_id"]))),
-                         "episode 0 rows name another rplat episode or segment"),
+    "wrong_episode_id": (
+        _side(lambda t: t.update(episode_id=["ep_wrong"] * len(t["episode_id"]))),
+        "episode 0 rows name another rplat episode or segment",
+    ),
     "swapped_episode_index": (_side(_swap_eps), "rows name another rplat episode or segment"),
     "times_not_rising": (_side(_swap_two), "episode 0 capture times do not strictly rise .first problem at frame 6"),
-    "spacing_off_recorded_hz": (_side(lambda t: t.update(time_ns=[int(x * 1.01) for x in t["time_ns"]])),
-                                r"states recorded_hz 29.97, and its capture times are 29.67\d Hz apart on average, "
-                                r"more than 0.2% off"),
-    "rate_25_everywhere": (_all(_table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
-                                _json("rplat_export.json", _man_hz(25.0, 0)), _info_rates([25.0, 29.97]),
-                                _json("rplat_export.json", lambda j: j.update(recorded_rates_hz=[25.0, 29.97]))),
-                           "states recorded_hz 25, and its capture times are 29.970 Hz apart"),
-    "episode_id_in_table": (_table(lambda t: t["rplat_episode_id"].__setitem__(1, "ep_other")),
-                            "file-000.parquet: episode 1 names rplat episode 'ep_other', rplat_export.json"),
-    "episode_gone_from_data": (_data(lambda t: [t[k].__setitem__(slice(None), [v for v, e in zip(t[k], t[
-        "episode_index"]) if e == 0]) for k in sorted(t, key=lambda c: c == "episode_index")]),
-        "episode 1 has 0 frames|episodes \\[1\\], which rplat_export.json lists, have no frames"),
+    "spacing_off_recorded_hz": (
+        _side(lambda t: t.update(time_ns=[int(x * 1.01) for x in t["time_ns"]])),
+        r"states recorded_hz 29.97, and its capture times are 29.67\d Hz apart on average, "
+        r"more than 0.2% off",
+    ),
+    "rate_25_everywhere": (
+        _all(
+            _table(lambda t: t["recorded_hz"].__setitem__(0, 25.0)),
+            _json("rplat_export.json", _man_hz(25.0, 0)),
+            _info_rates([25.0, 29.97]),
+            _json("rplat_export.json", lambda j: j.update(recorded_rates_hz=[25.0, 29.97])),
+        ),
+        "states recorded_hz 25, and its capture times are 29.970 Hz apart",
+    ),
+    "episode_id_in_table": (
+        _table(lambda t: t["rplat_episode_id"].__setitem__(1, "ep_other")),
+        "file-000.parquet: episode 1 names rplat episode 'ep_other', rplat_export.json",
+    ),
+    "episode_gone_from_data": (
+        _data(
+            lambda t: [
+                t[k].__setitem__(slice(None), [v for v, e in zip(t[k], t["episode_index"]) if e == 0])
+                for k in sorted(t, key=lambda c: c == "episode_index")
+            ]
+        ),
+        "episode 1 has 0 frames|episodes \\[1\\], which rplat_export.json lists, have no frames",
+    ),
     "gr00t_edit_one": ("gr00t", _data(_cap(_edit_cap)), None),
     "gr00t_equal_pair": ("gr00t", _data(_cap(_equal_cap)), "episode 0 capture times do not strictly rise"),
-    "gr00t_short_episode": ("gr00t", _data(lambda t: [t[k].pop() for k in t]),  # Codex wrong_length: a8f5f9f took it
-                            "episode 0 has 39 frames, rplat_export.json says 40"),
-    "gr00t_unlisted_episode": ("gr00t", _data(lambda t: t.update(episode_index=[99] * len(t["episode_index"]))),
-                               "episode 99 is not one rplat_export.json lists"),
-    "gr00t_episode_id": ("gr00t", _json("meta/episodes.jsonl", lambda j: j[0].__setitem__("episode_id", "ep_x")),
-                         "meta/episodes.jsonl: episode 0 names rplat episode 'ep_x'"),
+    "gr00t_short_episode": (
+        "gr00t",
+        _data(lambda t: [t[k].pop() for k in t]),  # Codex wrong_length: a8f5f9f took it
+        "episode 0 has 39 frames, rplat_export.json says 40",
+    ),
+    "gr00t_unlisted_episode": (
+        "gr00t",
+        _data(lambda t: t.update(episode_index=[99] * len(t["episode_index"]))),
+        "episode 99 is not one rplat_export.json lists",
+    ),
+    "gr00t_episode_id": (
+        "gr00t",
+        _json("meta/episodes.jsonl", lambda j: j[0].__setitem__("episode_id", "ep_x")),
+        "meta/episodes.jsonl: episode 0 names rplat episode 'ep_x'",
+    ),
 }
 
 
@@ -988,19 +1154,35 @@ def test_rule_1_a_verified_export_still_comes_back_with_its_capture_times(export
         assert len(got.frames) == e["frames"] and got.frames[-1].time_ns == e["end_time_ns"] - e["start_time_ns"]
     _rehash(d)
     assert [f.time_ns for e in LeRobotImport(d, units="radians").episodes(10) for f in e.frames] == [
-        f.time_ns for e in eps for f in e.frames]
+        f.time_ns for e in eps for f in e.frames
+    ]
 
 
-@pytest.mark.parametrize("case", ["no_manifest", "manifest_unreadable", "no_files_map", "rates_stripped_lerobot",
-                                  "rates_stripped_gr00t", "side_table_alone", "capture_column_alone"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no_manifest",
+        "manifest_unreadable",
+        "no_files_map",
+        "rates_stripped_lerobot",
+        "rates_stripped_gr00t",
+        "side_table_alone",
+        "capture_column_alone",
+    ],
+)
 def test_rule_2_unverifiable_rplat_timing_is_refused_never_imported_plain(exports, tmp_path, case):
     """Rule 2. rplat timing data that cannot be verified refuses the import by name: no manifest (L23), a manifest
     with no digests, recorded rates stripped while capture times remain (L22, G09, here with the manifest rewritten
     to match), and capture times with nothing else (a side table or a capture_time_ns column added to a plain
     dataset). Red on a8f5f9f: each was imported as a plain dataset, at info.json's fps and frame_index / fps times."""
     plain = write_dataset(tmp_path / "plain", episodes=2, frames=40, fps=29.97, video=False, license="mit")
-    d = {"no_manifest": "lerobot", "manifest_unreadable": "lerobot", "no_files_map": "gr00t",
-         "rates_stripped_lerobot": "lerobot", "rates_stripped_gr00t": "gr00t"}.get(case)
+    d = {
+        "no_manifest": "lerobot",
+        "manifest_unreadable": "lerobot",
+        "no_files_map": "gr00t",
+        "rates_stripped_lerobot": "lerobot",
+        "rates_stripped_gr00t": "gr00t",
+    }.get(case)
     d = _copy(exports, d, tmp_path) if d else plain
     if case == "no_manifest":
         (d / "rplat_export.json").unlink()
@@ -1012,14 +1194,21 @@ def test_rule_2_unverifiable_rplat_timing_is_refused_never_imported_plain(export
         _json("rplat_export.json", lambda j: j.pop("files"))(d)
         match = "rplat_export.json has no files map of sha256 digests"
     elif case == "rates_stripped_lerobot":
-        _all(_table(lambda t: t.pop("recorded_hz")), _json("rplat_export.json", _strip_man), _info_rates(None),
-             _json("rplat_export.json", lambda j: j.pop("recorded_rates_hz")))(d)
+        _all(
+            _table(lambda t: t.pop("recorded_hz")),
+            _json("rplat_export.json", _strip_man),
+            _info_rates(None),
+            _json("rplat_export.json", lambda j: j.pop("recorded_rates_hz")),
+        )(d)
         _rehash(d)
         match = "no episode states its recorded_hz, .*recorded rates stripped while capture times remain"
     elif case == "rates_stripped_gr00t":
-        _all(_json("meta/episodes.jsonl", lambda j: [e.pop("recorded_hz") for e in j]),
-             _json("rplat_export.json", _strip_man), _info_rates(None),
-             _json("rplat_export.json", lambda j: j.pop("recorded_rates_hz")))(d)
+        _all(
+            _json("meta/episodes.jsonl", lambda j: [e.pop("recorded_hz") for e in j]),
+            _json("rplat_export.json", _strip_man),
+            _info_rates(None),
+            _json("rplat_export.json", lambda j: j.pop("recorded_rates_hz")),
+        )(d)
         _rehash(d)
         match = "no episode states its recorded_hz, .*recorded rates stripped while capture times remain"
     elif case == "side_table_alone":
@@ -1027,8 +1216,10 @@ def test_rule_2_unverifiable_rplat_timing_is_refused_never_imported_plain(export
         match = f"rplat_export.json is missing or cannot be read, and the dataset carries rplat timing data \\({SIDE}"
     else:
         _data(lambda t: t.update(capture_time_ns=list(range(len(t["timestamp"])))))(d)
-        match = "rplat_export.json is missing or cannot be read, and the dataset carries rplat timing data " \
-                r"\(capture_time_ns in data/"
+        match = (
+            "rplat_export.json is missing or cannot be read, and the dataset carries rplat timing data "
+            r"\(capture_time_ns in data/"
+        )
     with pytest.raises(ImportRefused, match=match) as e:
         list(LeRobotImport(d, units="radians").episodes(10))
     assert VERIFIED in str(e.value)
@@ -1061,7 +1252,14 @@ def test_the_importer_decodes_parquet_without_arrow_threads():
     import rplat.adapters.data_source.lerobot_import as mod
 
     assert mod.THREADS is False
-    calls = [n for n in ast.walk(ast.parse(inspect.getsource(mod))) if isinstance(n, ast.Call)
-             and isinstance(n.func, ast.Attribute) and n.func.attr in ("read_table", "ParquetDataset", "iter_batches")]
-    assert calls and all(any(k.arg == "use_threads" and isinstance(k.value, ast.Name) and k.value.id == "THREADS"
-                             for k in c.keywords) for c in calls)
+    calls = [
+        n
+        for n in ast.walk(ast.parse(inspect.getsource(mod)))
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr in ("read_table", "ParquetDataset", "iter_batches")
+    ]
+    assert calls and all(
+        any(k.arg == "use_threads" and isinstance(k.value, ast.Name) and k.value.id == "THREADS" for k in c.keywords)
+        for c in calls
+    )

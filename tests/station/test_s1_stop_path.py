@@ -10,6 +10,7 @@
 
 Each test failed on db4f7c8 unless its docstring says it is a guard.
 """
+
 import gc
 import json
 import subprocess
@@ -90,17 +91,32 @@ SCRIPT = textwrap.dedent("""
 """)
 
 
-@pytest.mark.parametrize("point,at", [("tick_wait", 1), ("tick_wait", 8), ("tick_wait", 30), ("worker_check", 5)],
-                         ids=["first_wait", "tick_8_wait", "tick_30_wait", "worker_check"])
+@pytest.mark.parametrize(
+    "point,at",
+    [("tick_wait", 1), ("tick_wait", 8), ("tick_wait", 30), ("worker_check", 5)],
+    ids=["first_wait", "tick_8_wait", "tick_30_wait", "worker_check"],
+)
 def test_sigterm_outside_a_held_write_latches_and_stops_the_episode_like_a_ctrl_c(tmp_path, point, at):
-    r = subprocess.run([sys.executable, "-c", SCRIPT, str(HERE), point, str(at), str(tmp_path)],
-                       capture_output=True, text=True, timeout=180)
+    r = subprocess.run(
+        [sys.executable, "-c", SCRIPT, str(HERE), point, str(at), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     assert r.returncode == 0, (r.returncode, r.stderr[-3000:])
     out = json.loads(r.stdout.strip().splitlines()[-1])
     assert out["armed_at_signal"] is True and out["holding_at_signal"] is False, out  # armed, outside a write
-    assert out == {**out, "ended": "Terminated", "exit_code": 143, "latched": True,
-                   "reason": "operator stop: SIGTERM", "armed_after": False, "whole": True, "sealed": True,
-                   "stops": ["operator stop: SIGTERM"]}, out
+    assert out == {
+        **out,
+        "ended": "Terminated",
+        "exit_code": 143,
+        "latched": True,
+        "reason": "operator stop: SIGTERM",
+        "armed_after": False,
+        "whole": True,
+        "sealed": True,
+        "stops": ["operator stop: SIGTERM"],
+    }, out
 
 
 # ---------------------------------------------------------------- 2. the frozen heap under overlapping episodes
@@ -116,6 +132,7 @@ def _spy_freezes(monkeypatch, *rigs):
             if sys._getframe(1).f_globals.get("__name__") == "rplat.station.loop":
                 seq.append((name, any(r.s0.armed for r in rigs)))
             return real[name](*a, **k)
+
         return fn
 
     monkeypatch.setattr(gc, "freeze", spy("freeze"))
@@ -168,7 +185,9 @@ def test_overlapping_episodes_thaw_the_heap_within_the_bound(tmp_path, monkeypat
         round7._close(long, short)
         gc.unfreeze()
     assert {k: v for k, v in box.items() if not k.endswith("_msg")} == {
-        "long": "returned", **{f"short{i}": "returned" for i in range(shorts)}}, box
+        "long": "returned",
+        **{f"short{i}": "returned" for i in range(shorts)},
+    }, box
     assert [s for s in seq if s[0] == "unfreeze" and s[1]] == [], seq  # never thawed while anything was armed
     assert _longest_frozen_run(seq) <= bound, seq
     assert sum(1 for s in seq if s[0] == "freeze") == shorts + 1

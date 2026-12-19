@@ -1,4 +1,5 @@
 """The Grok self-check pass found these; each probe is kept here as a test."""
+
 import time
 
 import pytest
@@ -20,8 +21,16 @@ def train(t, **over):
 @pytest.mark.parametrize("p50, p99, mx", [(0.0, 0.0, 0.0), (-1.0, -1.0, -1.0), (0.1, 0.05, 0.2), (0.1, 0.2, 0.15)])
 def test_a_zero_negative_or_disordered_result_is_not_stored_and_not_accepted(trained, p50, p99, mx):
     ck_id = trained.outcome.checkpoint.id
-    r = lat.LatencyResult(host=lat.host_id(), artifact_sha256=trained.outcome.artifact_sha256, calls=1000,
-                          p50_ms=p50, p99_ms=p99, max_ms=mx, load1=1.0, measured_at=time.time())
+    r = lat.LatencyResult(
+        host=lat.host_id(),
+        artifact_sha256=trained.outcome.artifact_sha256,
+        calls=1000,
+        p50_ms=p50,
+        p99_ms=p99,
+        max_ms=mx,
+        load1=1.0,
+        measured_at=time.time(),
+    )
     with pytest.raises(ValueError, match="not a measurement"):
         lat.record(trained.platform.meta, ck_id, r)
     meta = trained.platform.meta  # written behind record's back: the gate still refuses it
@@ -35,8 +44,9 @@ def test_a_clock_that_does_not_move_forward_measures_nothing(trained, clock):
     ticks = iter(range(10**6, 0, -1)) if clock == "backwards" else None
     fake = (lambda: 5) if clock == "stuck" else (lambda: next(ticks))
     with pytest.raises(lat.LatencyRefused, match="clock"):
-        lat.benchmark(op.policy, artifact_sha256=trained.outcome.artifact_sha256, calls=lat.MIN_CALLS, warmup=1,
-                      clock=fake)
+        lat.benchmark(
+            op.policy, artifact_sha256=trained.outcome.artifact_sha256, calls=lat.MIN_CALLS, warmup=1, clock=fake
+        )
 
 
 # 2. a failed save keeps the artifact that was there
@@ -127,8 +137,11 @@ def test_status_read_while_a_cancel_reaps_is_not_terminal_until_the_group_is_gon
     from rplat.slots import JobSpec
 
     c = slots.create("compute", "local", root=tmp_path / "jobs")
-    jid = c.submit(JobSpec(name="t", command=(sys.executable, "-c", "import time; time.sleep(60)"),
-                           max_cost_usd=0.0, max_seconds=60.0))
+    jid = c.submit(
+        JobSpec(
+            name="t", command=(sys.executable, "-c", "import time; time.sleep(60)"), max_cost_usd=0.0, max_seconds=60.0
+        )
+    )
     stopping, go = threading.Event(), threading.Event()
     real = local._stop_group
 

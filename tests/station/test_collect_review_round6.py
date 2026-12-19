@@ -15,6 +15,7 @@
 
 Each test here failed before the fix.
 """
+
 import contextlib
 import ctypes
 import ctypes.util
@@ -130,8 +131,12 @@ def _c_mutex_wait_while_a_thread_spins(ms):
         spinner.join()
 
 
-STALLS = {"c_mutex": _c_mutex_wait, "c_mutex_and_a_spinning_thread": _c_mutex_wait_while_a_thread_spins,
-          "py_lock": _py_lock_wait, "pure_python": _pure_python}
+STALLS = {
+    "c_mutex": _c_mutex_wait,
+    "c_mutex_and_a_spinning_thread": _c_mutex_wait_while_a_thread_spins,
+    "py_lock": _py_lock_wait,
+    "pure_python": _pure_python,
+}
 
 
 def _stalled_stop(tmp_path, sig, stall):
@@ -170,9 +175,16 @@ def _stalled_stop(tmp_path, sig, stall):
     sets = [e for e in rig.s0.events if e["type"] == "stop_latch_set"]
     assert sets, "the latch was never set"
     events = [e for e in SessionReader(rig.path).events() if e["type"] == "stop_latch"]
-    return {"ms": (sets[0]["t_ns"] - seen["t_kill"]) / 1e6, "before_end": sets[0]["t_ns"] < seen["t_end"],
-            "stall_ms": (seen["t_end"] - seen["t_kill"]) / 1e6, "reason": sets[0]["reason"],
-            "writes_before": seen["writes"], "writes": rig.s0.arm_writes, "ended": seen["ended"], "file": events}
+    return {
+        "ms": (sets[0]["t_ns"] - seen["t_kill"]) / 1e6,
+        "before_end": sets[0]["t_ns"] < seen["t_end"],
+        "stall_ms": (seen["t_end"] - seen["t_kill"]) / 1e6,
+        "reason": sets[0]["reason"],
+        "writes_before": seen["writes"],
+        "writes": rig.s0.arm_writes,
+        "ended": seen["ended"],
+        "file": events,
+    }
 
 
 @pytest.mark.parametrize("stall", list(STALLS))
@@ -185,9 +197,11 @@ def test_a_stop_signal_latches_within_10_ms_whatever_the_main_thread_is_waiting_
         runs.append(_stalled_stop(tmp_path / f"r{i}", sig, stall))
     load = os.getloadavg()
     ms = sorted(r["ms"] for r in runs)
-    print(f"\n{name} in a {STALL_MS:.0f} ms {stall} stall on the main thread, load average {load[0]:.2f}: latch "
-          f"after {ms[0]:.3f} / {ms[len(ms) // 2]:.3f} / {ms[-1]:.3f} ms (min / median / max); the stall went on "
-          f"{min(r['stall_ms'] for r in runs):.1f} ms after the signal")
+    print(
+        f"\n{name} in a {STALL_MS:.0f} ms {stall} stall on the main thread, load average {load[0]:.2f}: latch "
+        f"after {ms[0]:.3f} / {ms[len(ms) // 2]:.3f} / {ms[-1]:.3f} ms (min / median / max); the stall went on "
+        f"{min(r['stall_ms'] for r in runs):.1f} ms after the signal"
+    )
     for r in runs:
         assert r["ms"] < LATCH_MS, f"the latch waited {r['ms']:.1f} ms for the {stall} stall"
         assert r["before_end"], "latched only once the stall ended"
@@ -220,8 +234,9 @@ def _stop_in_a_full_collection(tmp_path, sig):
     the interpreter lock. Returns the latch time from the signal and how long the collection took (ms)."""
     ballast = [[] for _ in range(3_000_000)]  # noqa: F841 (alive through the episode)
     rig = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6]), episode_s=0.2)
-    sender = subprocess.Popen([sys.executable, "-c", _SENDER, str(int(sig))], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, text=True)
+    sender = subprocess.Popen(
+        [sys.executable, "-c", _SENDER, str(int(sig))], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
     assert sender.stdout.readline().strip() == "ready"
     original = rig.writer._fw.add
     channel = rig.writer._streams[control_topic("follower")].channel
@@ -257,9 +272,11 @@ def test_a_stop_during_a_full_garbage_collection_latches_within_10_ms(tmp_path, 
     for i in range(3):
         (tmp_path / f"r{i}").mkdir()
         runs.append(_stop_in_a_full_collection(tmp_path / f"r{i}", sig))
-    print(f"\n{signal.Signals(sig).name} in a full collection with a 3 million object heap, load average "
-          f"{os.getloadavg()[0]:.2f}: latch after {', '.join(f'{ms:.3f}' for ms, _ in runs)} ms; the collections took "
-          f"{', '.join(f'{g:.1f}' for _, g in runs)} ms")
+    print(
+        f"\n{signal.Signals(sig).name} in a full collection with a 3 million object heap, load average "
+        f"{os.getloadavg()[0]:.2f}: latch after {', '.join(f'{ms:.3f}' for ms, _ in runs)} ms; the collections took "
+        f"{', '.join(f'{g:.1f}' for _, g in runs)} ms"
+    )
     for ms, gc_ms in runs:
         assert ms < LATCH_MS, f"the latch waited {ms:.1f} ms for a {gc_ms:.1f} ms collection"
 
@@ -324,8 +341,10 @@ def test_two_episodes_on_two_threads_put_the_switch_interval_back(tmp_path):
     outer = sys.getswitchinterval()
     for name in ("a", "b"):
         (tmp_path / name).mkdir()
-    rigs = [teleop_rig(tmp_path / name, SimLeader(waypoints=[(0.2,) * 6]), episode_s=s)
-            for name, s in (("a", 0.3), ("b", 0.8))]
+    rigs = [
+        teleop_rig(tmp_path / name, SimLeader(waypoints=[(0.2,) * 6]), episode_s=s)
+        for name, s in (("a", 0.3), ("b", 0.8))
+    ]
     errs = []
 
     def run(rig):
@@ -438,10 +457,16 @@ def test_an_episodes_warm_up_starts_a_new_take_not_the_last_episodes(tmp_path):
     from rplat.station.collect import collect_sim_session
     from rplat.station.discovery import SimWiring
 
-    out = collect_sim_session(Platform.ephemeral(tmp_path / "home"), SimWiring(control_hz=50.0),
-                              teleop="scripted_expert", episodes=2, episode_s=1.5,
-                              workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True,
-                              on_episode=lambda res: time.sleep(1.5))
+    out = collect_sim_session(
+        Platform.ephemeral(tmp_path / "home"),
+        SimWiring(control_hz=50.0),
+        teleop="scripted_expert",
+        episodes=2,
+        episode_s=1.5,
+        workspace_id=snap.LOCAL_WORKSPACE_ID,
+        allow_fakes=True,
+        on_episode=lambda res: time.sleep(1.5),
+    )
     assert out.stopped is None, out.stopped
     assert out.committed == 2
 
@@ -482,7 +507,8 @@ def test_the_threads_rplat_starts_leave_stop_signals_to_the_stop_thread(tmp_path
     def note():
         real()
         blocked[threading.current_thread().name] = set(stop_signals.STOP_SIGNALS) <= signal.pthread_sigmask(
-            signal.SIG_BLOCK, [])
+            signal.SIG_BLOCK, []
+        )
 
     monkeypatch.setattr(stop_signals, "off_this_thread", note)
     rig = teleop_rig(tmp_path, SimLeader(waypoints=[(0.2,) * 6]), episode_s=0.2, threaded=True)
@@ -552,6 +578,7 @@ def _toctou(tmp_path, sig, line, nth=20):
                 seen["writes_at_latch"] = rig.s0.arm_writes
                 seen["acts_at_latch"] = len(acts)
             return line
+
         return line
 
     line_no = line
@@ -566,8 +593,7 @@ def _toctou(tmp_path, sig, line, nth=20):
         _close(rig)
     rd = SessionReader(rig.path)
     seen["events"] = [e["data"] for e in rd.events() if e["type"] == "stop_latch"]
-    seen["applied_steps"] = [m.data for m in rd.messages([control_topic("follower")])
-                             if m.data.get("applied_time")]
+    seen["applied_steps"] = [m.data for m in rd.messages([control_topic("follower")]) if m.data.get("applied_time")]
     seen["applied"] = len(list(rd.messages([applied_topic("follower")])))
     seen["acts_after_latch"] = len(acts) - seen["acts_at_latch"]
     seen["writes"] = rig.s0.arm_writes
@@ -579,8 +605,13 @@ def test_a_stop_past_the_final_gate_lets_that_one_write_out_and_the_stop_event_n
     s = _toctou(tmp_path, sig, ACT)
     assert s["acts_after_latch"] == 1, "the one write already past its final gate goes out, and no other"
     assert s["writes"] == s["writes_at_latch"] == s["applied"]  # counted before the call, recorded after it
-    assert s["events"] == [{"reason": f"operator stop: {signal.Signals(sig).name}", "by": "signal",
-                            "write_in_flight": {"arm_write": s["writes_at_latch"], "step": s["step"]}}]
+    assert s["events"] == [
+        {
+            "reason": f"operator stop: {signal.Signals(sig).name}",
+            "by": "signal",
+            "write_in_flight": {"arm_write": s["writes_at_latch"], "step": s["step"]},
+        }
+    ]
     assert s["step"] in {d["step"] for d in s["applied_steps"]}  # and that step's applied action is in the file
 
 
@@ -622,6 +653,7 @@ def test_two_threads_setting_the_latch_at_once_tell_the_listeners_once():
                 paused.set()
                 go.wait(5)
             return line
+
         return line
 
     def first():
@@ -690,7 +722,8 @@ def test_a_ctrl_c_during_the_commands_imports_exits_cleanly(tmp_path):
     waits for the imports and exits 130 with one line, no traceback."""
     site = tmp_path / "site"
     site.mkdir()
-    (site / "sitecustomize.py").write_text(textwrap.dedent("""
+    (site / "sitecustomize.py").write_text(
+        textwrap.dedent("""
         import os, signal, sys
 
         class Kick:
@@ -703,7 +736,8 @@ def test_a_ctrl_c_during_the_commands_imports_exits_cleanly(tmp_path):
                 return None
 
         sys.meta_path.insert(0, Kick())
-    """))
+    """)
+    )
     p = _rplat(tmp_path / "home", "--teleop", "scripted_expert", "-n", "1", sitedir=site)
     out, err = p.communicate(timeout=120)
     assert p.returncode == 130, (p.returncode, err[-3000:])

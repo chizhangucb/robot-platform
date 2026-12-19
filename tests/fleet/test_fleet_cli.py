@@ -1,4 +1,5 @@
 """`rplat fleet` end to end on simulated stations: create from a template, run the same trials, compare."""
+
 import json
 import re
 
@@ -57,7 +58,10 @@ def test_a_seeded_bad_station_stands_out_from_the_command_line(home):
     assert "3 stations at 1 sites" in out.output and "each matches the template" in out.output
     shown = js("fleet", "show", "-t", "t")
     assert [(s["station"], s["site"], s["matches"]) for s in shown["stations"]] == [
-        ("t-01", "site-1", True), ("t-02", "site-1", True), ("t-03", "site-1", True)]
+        ("t-01", "site-1", True),
+        ("t-02", "site-1", True),
+        ("t-03", "site-1", True),
+    ]
     d = js("fleet", "run", "-t", "t", "-n", "2", "--workers", "1", "--inject-delay", "t-02=0.3")
     assert d["diagnosis"] == "station" and d["flagged"] == ["t-02"], d
     assert d["injected"] == {"t-02": 0.3}
@@ -97,8 +101,9 @@ def test_a_station_that_cannot_run_leaves_its_trials_unjudged(home, monkeypatch)
 
     monkeypatch.setattr(loop, "run_sim_session", blocked_at_t03)
     d = js("fleet", "run", "-t", "t", "-n", "1", "--workers", "1", code=1)
-    assert d["diagnosis"] == "incomplete" and d["errors"] == {"t-03": "LoadRefused: seeded: this station refuses "
-                                                                       "to start"}
+    assert d["diagnosis"] == "incomplete" and d["errors"] == {
+        "t-03": "LoadRefused: seeded: this station refuses to start"
+    }
     meta = store(home)
     t03 = next(s for s in meta.find(Station) if s.name == "t-03")
     assert [t.success for t in meta.find(Trial, plan_id=d["plan_id"]) if t.station_id == t03.id] == [None]
@@ -109,8 +114,11 @@ def test_a_station_that_cannot_run_leaves_its_trials_unjudged(home, monkeypatch)
 def test_the_fleet_is_shown_by_site(home):
     fleet(n=3, sites=2)
     shown = js("fleet", "show", "-t", "t")
-    assert [(s["station"], s["site"]) for s in shown["stations"]] == [("t-01", "site-1"), ("t-02", "site-1"),
-                                                                     ("t-03", "site-2")]
+    assert [(s["station"], s["site"]) for s in shown["stations"]] == [
+        ("t-01", "site-1"),
+        ("t-02", "site-1"),
+        ("t-03", "site-2"),
+    ]
 
 
 def test_a_station_off_its_template_stops_the_run_before_anything_moves(home):
@@ -171,10 +179,18 @@ def test_a_template_config_with_a_station_name_is_refused(home, tmp_path):
     assert r.exit_code == 2 and "names no station" in r.output
 
 
-@pytest.mark.parametrize("config, words", [
-    ("robot: fake\n", "cannot hold this station config"), ("robot: kinematic\n", "cannot hold"),
-    ("robot: so101_fakebus\n", "cannot hold"), ("robot: so101\n", "is a real arm"),
-    ("renderer: bogus\n", "cannot hold"), ("renderer: splat\n", "cannot hold"), ("role: a/b\n", "cannot hold")])
+@pytest.mark.parametrize(
+    "config, words",
+    [
+        ("robot: fake\n", "cannot hold this station config"),
+        ("robot: kinematic\n", "cannot hold"),
+        ("robot: so101_fakebus\n", "cannot hold"),
+        ("robot: so101\n", "is a real arm"),
+        ("renderer: bogus\n", "cannot hold"),
+        ("renderer: splat\n", "cannot hold"),
+        ("role: a/b\n", "cannot hold"),
+    ],
+)
 def test_a_template_config_the_template_cannot_hold_is_refused_by_name(home, tmp_path, config, words):
     # round 1: `fleet template -c` crashed with a TypeError (or KeyError, ValueError) for these
     cfg = tmp_path / "s.yaml"
@@ -189,30 +205,54 @@ def test_trials_are_judged_only_on_what_the_plan_says(home):
     meta = store(home)
     ck, st = new_id("ck"), [new_id("sta"), new_id("sta")]
     ic = InitialCondition(seed=0)
-    plan = TrialPlan(workspace_id=WS, task_id=new_id("task"), task_version=1, checkpoint_ids=(ck,), sequential=False,
-                     trials=[{"index": i, "station_id": s, "pair": 0, "initial_condition": ic, "checkpoint_id": ck}
-                             for i, s in enumerate(st)])
-    ok = {"episodes": [{"episode_id": None, "outcome": "success"}], "stopped": None, "checkpoint_id": ck,
-          "file_state": "sealed and indexed"}
-    runs = [fc.StationRun(st[0], "a", None, "StationBlocked: cam_front differs", 1.0),
-            fc.StationRun(st[1], "b", {**ok, "stopped": "SafetyError: stop latch"}, None, 1.0)]
+    plan = TrialPlan(
+        workspace_id=WS,
+        task_id=new_id("task"),
+        task_version=1,
+        checkpoint_ids=(ck,),
+        sequential=False,
+        trials=[
+            {"index": i, "station_id": s, "pair": 0, "initial_condition": ic, "checkpoint_id": ck}
+            for i, s in enumerate(st)
+        ],
+    )
+    ok = {
+        "episodes": [{"episode_id": None, "outcome": "success"}],
+        "stopped": None,
+        "checkpoint_id": ck,
+        "file_state": "sealed and indexed",
+    }
+    runs = [
+        fc.StationRun(st[0], "a", None, "StationBlocked: cam_front differs", 1.0),
+        fc.StationRun(st[1], "b", {**ok, "stopped": "SafetyError: stop latch"}, None, 1.0),
+    ]
     trials, why = fc.record_trials(meta, plan, runs)
     assert [t.success for t in trials] == [None, None]
     assert why == {0: "StationBlocked: cam_front differs", 1: "the session stopped: SafetyError: stop latch"}
-    for bad, words in (({**ok, "checkpoint_id": new_id("ck")}, "ran checkpoint"),
-                       ({**ok, "file_state": "unsealed"}, "file is unsealed"), (ok, "no stored episode")):
+    for bad, words in (
+        ({**ok, "checkpoint_id": new_id("ck")}, "ran checkpoint"),
+        ({**ok, "file_state": "unsealed"}, "file is unsealed"),
+        (ok, "no stored episode"),
+    ):
         again = TrialPlan(**{**plan.model_dump(), "id": new_id("tp")})
-        _, why = fc.record_trials(meta, again, [fc.StationRun(st[0], "a", bad, None, 1.0),
-                                                fc.StationRun(st[1], "b", bad, None, 1.0)])
+        _, why = fc.record_trials(
+            meta, again, [fc.StationRun(st[0], "a", bad, None, 1.0), fc.StationRun(st[1], "b", bad, None, 1.0)]
+        )
         assert words in why[0]
 
 
 def test_a_plan_without_its_run_record_is_not_compared(home):
     meta = store(home)
     ck = new_id("ck")
-    plan = meta.put(TrialPlan(workspace_id=WS, task_id=new_id("task"), task_version=1, checkpoint_ids=(ck,),
-                              trials=[{"index": i, "station_id": new_id("sta"), "pair": 0, "checkpoint_id": ck}
-                                      for i in range(2)]))
+    plan = meta.put(
+        TrialPlan(
+            workspace_id=WS,
+            task_id=new_id("task"),
+            task_version=1,
+            checkpoint_ids=(ck,),
+            trials=[{"index": i, "station_id": new_id("sta"), "pair": 0, "checkpoint_id": ck} for i in range(2)],
+        )
+    )
     with pytest.raises(fc.ResultError, match="0 fleet_run records"):
         fc.load_comparison(meta, WS, plan.id)
 
@@ -244,13 +284,15 @@ def test_a_killed_fleet_run_leaves_no_worker_running():
     import sys
     import time
 
-    script = ("import sys, time\n"
-              "from rplat.fleet import compare as fc\n"
-              "with fc._worker_pool(2) as pool:\n"
-              "    fs = [pool.submit(time.sleep, 120) for _ in range(2)]\n"
-              "    time.sleep(1.0)\n"
-              "    print(' '.join(str(p) for p in pool._processes), flush=True)\n"
-              "    [f.result() for f in fs]\n")
+    script = (
+        "import sys, time\n"
+        "from rplat.fleet import compare as fc\n"
+        "with fc._worker_pool(2) as pool:\n"
+        "    fs = [pool.submit(time.sleep, 120) for _ in range(2)]\n"
+        "    time.sleep(1.0)\n"
+        "    print(' '.join(str(p) for p in pool._processes), flush=True)\n"
+        "    [f.result() for f in fs]\n"
+    )
     parent = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
     workers = []
     try:

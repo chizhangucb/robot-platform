@@ -4,6 +4,7 @@ Before: ``is_fake`` read only the class's own ``FAKE``, so a one-line ``class Li
 class attribute set on the real adapter, a fake camera or pad built on a real backend, or a fake whose bus, opener or
 class was swapped after it was built all read as fakes. ``grant_sim_slack`` then gave the rig joint limit slack and
 System 0 asked no start token. Now each one ends with a named refusal, or with slack 0 and a start token required."""
+
 import types
 
 import pytest
@@ -70,12 +71,15 @@ def test_fake_set_on_the_real_class_is_refused_by_name(cls, monkeypatch):
     refused_slack(object.__new__(cls), f"{cls.__name__} states FAKE")
 
 
-@pytest.mark.parametrize("make,word", [
-    (lambda: FakeUVCCameras(backend=V4L2Backend()), "uvc_fake runs only on a FakeUVCBackend"),
-    (lambda: FakeUVCCameras(backend=type("Sub", (FakeUVCBackend,), {})()), "uvc_fake runs only"),
-    (lambda: FakeGamepad(pad=lambda: PadState(0, {}, {})), "gamepad_fake runs only on a ScriptedPad"),
-    (lambda: FakeGamepad(pad=type("Sub", (ScriptedPad,), {})()), "gamepad_fake runs only"),
-])
+@pytest.mark.parametrize(
+    "make,word",
+    [
+        (lambda: FakeUVCCameras(backend=V4L2Backend()), "uvc_fake runs only on a FakeUVCBackend"),
+        (lambda: FakeUVCCameras(backend=type("Sub", (FakeUVCBackend,), {})()), "uvc_fake runs only"),
+        (lambda: FakeGamepad(pad=lambda: PadState(0, {}, {})), "gamepad_fake runs only on a ScriptedPad"),
+        (lambda: FakeGamepad(pad=type("Sub", (ScriptedPad,), {})()), "gamepad_fake runs only"),
+    ],
+)
 def test_the_fake_camera_and_pad_take_nothing_but_their_fake_backend(make, word):
     with pytest.raises(TypeError, match=word):
         make()
@@ -209,8 +213,10 @@ def test_a_forged_opener_that_only_looks_like_the_fake_one_is_refused():
         is_fake(arm)
 
 
-@pytest.mark.parametrize("where,name", [("fake_bus", "write"), ("fake_bus", "reopen"), ("_arm", "write_goal"),
-                                        ("bus", "_send"), ("bus", "sync_read")])
+@pytest.mark.parametrize(
+    "where,name",
+    [("fake_bus", "write"), ("fake_bus", "reopen"), ("_arm", "write_goal"), ("bus", "_send"), ("bus", "sync_read")],
+)
 def test_a_method_replaced_on_the_fake_bus_the_arm_or_the_bus_wrapper_is_refused(where, name):
     arm = SO101FakeBus()
     arm.connect()

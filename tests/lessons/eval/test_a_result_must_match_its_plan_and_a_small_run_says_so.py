@@ -1,5 +1,6 @@
 """Lesson: a trial that ran something other than the plan says is not evidence for the plan; a run too small to
 settle the question is labelled exploratory, never presented as a verdict."""
+
 import pytest
 
 from rplat.eval.compare import ResultError, compare

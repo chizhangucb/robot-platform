@@ -1,6 +1,7 @@
 """The tool call perf gate still catches a real regression (CHI-1177, CHI-1182): the median of rounds and the
 calibration scaling are not ways to pass. A sleep is added to the tool's handler, so it only ever adds time and the
 verdict does not depend on runner speed."""
+
 from __future__ import annotations
 
 import time
@@ -40,8 +41,19 @@ def test_the_limit_scales_up_with_a_slow_runner_and_never_below_20_ms(py_ms, lim
     assert gate.scaled_limit({"py_ms": py_ms}) == pytest.approx(limit)
 
 
-@pytest.mark.parametrize("cal", [{}, {"py_ms": None}, {"py_ms": "x"}, {"py_ms": float("nan")}, {"py_ms": 0},
-                                 {"py_ms": -3.0}, {"py_ms": float("inf")}, None])
+@pytest.mark.parametrize(
+    "cal",
+    [
+        {},
+        {"py_ms": None},
+        {"py_ms": "x"},
+        {"py_ms": float("nan")},
+        {"py_ms": 0},
+        {"py_ms": -3.0},
+        {"py_ms": float("inf")},
+        None,
+    ],
+)
 def test_a_calibration_without_a_usable_py_ms_is_refused(cal):
     with pytest.raises(AssertionError, match="py_ms"):
         gate.scaled_limit(cal)

@@ -1,12 +1,23 @@
 """Templates and fleets: stations made from one template match it, sites group them, workspaces stay apart."""
+
 import threading
 
 import pytest
 
 from rplat.config import Config
 from rplat.fleet import site as fsite
-from rplat.fleet.template import (FLEET_EVENT, FleetRefused, TemplateError, create_fleet, find_template,
-                                  fleet_stations, match, save_template, template_from_wiring, wiring_for)
+from rplat.fleet.template import (
+    FLEET_EVENT,
+    FleetRefused,
+    TemplateError,
+    create_fleet,
+    find_template,
+    fleet_stations,
+    match,
+    save_template,
+    template_from_wiring,
+    wiring_for,
+)
 from rplat.platform import Platform
 from rplat.schema import Event, Site, Station, StationSnapshot, Template, new_id
 from rplat.station import snapshot as snap
@@ -31,19 +42,30 @@ def test_a_template_holds_the_devices_profile_and_rate_of_its_config(home):
     t = make_template(p, control_hz=50.0, safety={"max_speed": 1.5}, renderer="flat", size=(60, 80))
     assert t.control_hz == 50.0 and set(t.safety_profile["max_speed"]) == {1.5}
     kinds = {d.role: (d.kind, d.adapter) for d in t.devices}
-    assert kinds == {"follower": ("arm", "sim6"), "cam_front": ("camera", "sim"), "cam_overhead": ("camera", "sim"),
-                     "cam_wrist": ("camera", "sim")}
+    assert kinds == {
+        "follower": ("arm", "sim6"),
+        "cam_front": ("camera", "sim"),
+        "cam_overhead": ("camera", "sim"),
+        "cam_wrist": ("camera", "sim"),
+    }
     arm = next(d for d in t.devices if d.kind == "arm")
     assert dict(arm.params["asset_pins"])  # the arm is pinned to its asset files
     w = wiring_for(t, "x-01")
-    assert (w.station, w.robot, w.role, w.renderer, w.size, w.control_hz) == ("x-01", "sim6", "follower", "flat",
-                                                                               (60, 80), 50.0)
+    assert (w.station, w.robot, w.role, w.renderer, w.size, w.control_hz) == (
+        "x-01",
+        "sim6",
+        "follower",
+        "flat",
+        (60, 80),
+        50.0,
+    )
 
 
 def test_a_template_refuses_what_it_cannot_carry(home):
     with pytest.raises(TemplateError, match="nominal"):
-        template_from_wiring(WS, "t", SimWiring(cameras={"overhead": "front", "front": "overhead", "wrist": "wrist"}),
-                             allow_fakes=True)
+        template_from_wiring(
+            WS, "t", SimWiring(cameras={"overhead": "front", "front": "overhead", "wrist": "wrist"}), allow_fakes=True
+        )
     with pytest.raises(TemplateError, match="policy runtime"):
         template_from_wiring(WS, "t", SimWiring(policy={"adapter": "fake_remote"}), allow_fakes=True)
     with pytest.raises(TemplateError, match="fake"):
@@ -71,9 +93,12 @@ def test_a_template_wiring_is_never_guessed(home):
     p = platform(home)
     t = make_template(p)
     cams = [d for d in t.devices if d.kind == "camera"]
-    no_size = Template(workspace_id=WS, name="u", devices=tuple(
-        d.model_copy(update={"params": {"renderer": "flat"}}) if d is cams[0] else d for d in t.devices),
-        safety_profile=dict(t.safety_profile))
+    no_size = Template(
+        workspace_id=WS,
+        name="u",
+        devices=tuple(d.model_copy(update={"params": {"renderer": "flat"}}) if d is cams[0] else d for d in t.devices),
+        safety_profile=dict(t.safety_profile),
+    )
     with pytest.raises(TemplateError, match="size"):
         wiring_for(no_size, "s")
     no_arm = Template(workspace_id=WS, name="v", devices=tuple(cams), safety_profile=dict(t.safety_profile))
@@ -122,9 +147,16 @@ def test_a_station_name_in_use_is_refused_before_anything_is_written(home):
         create_fleet(p, workspace_id=WS, template=t, n=2, sites=["s2"], prefix="u", allow_fakes=True)
 
 
-@pytest.mark.parametrize("n,sites,words", [(0, ["a"], "whole number"), (2, [], "at least one site"),
-                                           (1, ["a", "b"], "every site needs a station"),
-                                           (2, ["a", "a"], "named twice"), (2, [" "], "blank")])
+@pytest.mark.parametrize(
+    "n,sites,words",
+    [
+        (0, ["a"], "whole number"),
+        (2, [], "at least one site"),
+        (1, ["a", "b"], "every site needs a station"),
+        (2, ["a", "a"], "named twice"),
+        (2, [" "], "blank"),
+    ],
+)
 def test_bad_fleet_shapes_are_refused(home, n, sites, words):
     p = platform(home)
     t = make_template(p)
@@ -188,8 +220,9 @@ def test_two_creates_with_clashing_names_never_both_make_them(home, monkeypatch)
 
     def run(name, t):
         try:
-            out[name] = create_fleet(platform(home), workspace_id=WS, template=t, n=2, sites=["s1"], prefix="x",
-                                     allow_fakes=True)
+            out[name] = create_fleet(
+                platform(home), workspace_id=WS, template=t, n=2, sites=["s1"], prefix="x", allow_fakes=True
+            )
         except FleetRefused as e:
             out[name] = e
 
@@ -237,13 +270,15 @@ def test_a_same_named_station_in_another_workspace_never_adopts_its_calibration(
 
     p = platform(home)
     a, b = new_id("ws"), new_id("ws")
-    sa = create_fleet(p, workspace_id=a, template=make_template(p, ws=a), n=1, sites=["s"],
-                      allow_fakes=True).stations[0]
+    sa = create_fleet(p, workspace_id=a, template=make_template(p, ws=a), n=1, sites=["s"], allow_fakes=True).stations[
+        0
+    ]
     odd = {"joint_offsets": [0.123] * 6, "gripper_scale": 0.789}
     for folder in (p.workdir("stations", sa.name), station_dir(p, a, sa.id)):  # by name (before) and its own
         SimCalibrationDevice(folder / "device").write_calibration("follower", odd)
-    sb = create_fleet(p, workspace_id=b, template=make_template(p, ws=b), n=1, sites=["s"],
-                      allow_fakes=True).stations[0]
+    sb = create_fleet(p, workspace_id=b, template=make_template(p, ws=b), n=1, sites=["s"], allow_fakes=True).stations[
+        0
+    ]
     assert sb.name == sa.name and sb.id != sa.id
     values = dict(p.meta.get(StationSnapshot, sb.current_snapshot_id).calibrations[0].values)
     assert values["gripper_scale"] != 0.789 and list(values["joint_offsets"]) != odd["joint_offsets"]
@@ -289,12 +324,18 @@ def test_match_names_every_difference(home):
     assert any("control rate" in d for d in diffs) and any("max_speed" in d for d in diffs)
     devs = tuple(d.model_copy(update={"adapter": "sim7"}) if d.kind == "arm" else d for d in t.devices)[1:]
     odd = Template(workspace_id=WS, name="odd", devices=devs, safety_profile=dict(t.safety_profile))
-    assert set(match(odd, s)) == {"cam_front: on the station, not in the template",
-                                  "follower: adapter 'sim6', the template's is 'sim7'"}
-    pins = tuple(d.model_copy(update={"params": {"asset_pins": {"sim6_cell.xml": "0" * 64}}}) if d.kind == "arm"
-                 else d for d in t.devices)
-    assert any("asset files" in d for d in match(Template(workspace_id=WS, name="p", devices=pins,
-                                                          safety_profile=dict(t.safety_profile)), s))
+    assert set(match(odd, s)) == {
+        "cam_front: on the station, not in the template",
+        "follower: adapter 'sim6', the template's is 'sim7'",
+    }
+    pins = tuple(
+        d.model_copy(update={"params": {"asset_pins": {"sim6_cell.xml": "0" * 64}}}) if d.kind == "arm" else d
+        for d in t.devices
+    )
+    assert any(
+        "asset files" in d
+        for d in match(Template(workspace_id=WS, name="p", devices=pins, safety_profile=dict(t.safety_profile)), s)
+    )
 
 
 def test_a_fleet_id_held_by_a_changed_record_is_refused_never_reused(home):

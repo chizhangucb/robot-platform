@@ -2,6 +2,7 @@
 console (an Operator holding it, through the API the browser's forms post to) claims the request, takes the arm over,
 hands it back and resolves it with a label. The takeover goes through the takeover machine and System 0, the episode
 resumes under the policy, the session file and the index record the rescue, and the failures list shows it."""
+
 from __future__ import annotations
 
 import threading
@@ -44,8 +45,11 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
 
     def person():
         try:
-            v = until("a request and a listening run", lambda v: v["request"] and state(v) == "autonomous"
-                      and v["report"].get("request_id"), 20)
+            v = until(
+                "a request and a listening run",
+                lambda v: v["request"] and state(v) == "autonomous" and v["report"].get("request_id"),
+                20,
+            )
             rid = v["request"]["request_id"]
             for step in ("claim", "takeover"):
                 r = c.post(f"{url}/{step}", json={"request_id": rid}, headers=SAME)
@@ -59,8 +63,9 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
             asked = time.time_ns()
             until("the policy again", lambda v: state(v) == "autonomous" and v["report"]["ns"] > asked, 15)
             said.append(("resumed", time.monotonic()))
-            r = c.post(f"{url}/resolve", json={"request_id": rid, "label": "stuck", "note": "freed the wrist"},
-                       headers=SAME)
+            r = c.post(
+                f"{url}/resolve", json={"request_id": rid, "label": "stuck", "note": "freed the wrist"}, headers=SAME
+            )
             assert r.status_code == 200, r.text
             said.append(("resolve", time.monotonic()))
         except BaseException as e:  # noqa: BLE001 (reported by the test's main thread)
@@ -71,11 +76,22 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
     platform = Platform(Config(home=fresh_site.home, allow_fakes=True))
     reset_stations()
     try:
-        r = run_rescue_session(platform, SimWiring(station="sim6"), workspace_id=WS, queue=RescueQueue(platform.meta, WS),
-                               ladder=Ladder(sim_availability(in_episode=False)), rescuer=ConsoleRescuer(poll_s=0.05),
-                               settings=TakeoverSettings(leader_drive=True), stuck_after_s=1.0, episodes=1,
-                               episode_s=16.0, leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)], sim_time=False,
-                               threaded=True, allow_fakes=True)
+        r = run_rescue_session(
+            platform,
+            SimWiring(station="sim6"),
+            workspace_id=WS,
+            queue=RescueQueue(platform.meta, WS),
+            ladder=Ladder(sim_availability(in_episode=False)),
+            rescuer=ConsoleRescuer(poll_s=0.05),
+            settings=TakeoverSettings(leader_drive=True),
+            stuck_after_s=1.0,
+            episodes=1,
+            episode_s=16.0,
+            leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
+            sim_time=False,
+            threaded=True,
+            allow_fakes=True,
+        )
     finally:
         reset_stations()
     t.join(30)
@@ -86,9 +102,14 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
     me = fresh_site.app.state.access.authorize(fresh_site.token("op"), WS, "station:read").member_id
     desk = [(e["type"], e.get("by"), e.get("request_id")) for e in r.desk if e["type"].startswith("rescue_")]
     rid = desk[0][2]
-    assert desk[:6] == [("rescue_queued", None, rid), ("rescue_claimed", me, rid), ("rescue_takeover_asked", me, rid),
-                        ("rescue_handback_asked", me, rid), ("rescue_handed_back", me, rid),
-                        ("rescue_resolved", me, rid)], why
+    assert desk[:6] == [
+        ("rescue_queued", None, rid),
+        ("rescue_claimed", me, rid),
+        ("rescue_takeover_asked", me, rid),
+        ("rescue_handback_asked", me, rid),
+        ("rescue_handed_back", me, rid),
+        ("rescue_resolved", me, rid),
+    ], why
     # after the rescue the policy drives on; should the arm stall again later in the episode (real time, a loaded
     # machine), that is a new request of its own, and the run then stops honestly waiting for a person
     if desk[6:]:
@@ -97,8 +118,21 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
     else:
         assert r.session.stopped is None, why
     to = [x["to"] for x in r.transitions]
-    assert to[:9] == ["sync", "cued", "blend_in", "takeover_start", "correcting", "handback", "wait_policy",
-                      "policy_reset", "blend_out"] and to[9] == "autonomous", to
+    assert (
+        to[:9]
+        == [
+            "sync",
+            "cued",
+            "blend_in",
+            "takeover_start",
+            "correcting",
+            "handback",
+            "wait_policy",
+            "policy_reset",
+            "blend_out",
+        ]
+        and to[9] == "autonomous"
+    ), to
     (ep,) = r.session.episodes
     assert ep.end_reason == "finished" and r.rescued == [ep.episode_id]
     # the file holds the same story, and the index the rescue
@@ -114,8 +148,9 @@ def test_a_person_at_the_console_rescues_a_stuck_sim_station_and_the_episode_res
     assert after["report"]["state"] == "ended" and (after["request"] is None) == (not desk[6:])
     assert after["history"][0]["how"] == "stuck: freed the wrist" and after["history"][0]["resolved_by"] == me
     if stored.outcome == "failure" or stored.failure_label is not None:
-        row = next(x for x in c.get(f"/workspaces/{WS}/failures").json()["episodes"]
-                   if x["episode_id"] == ep.episode_id)
+        row = next(
+            x for x in c.get(f"/workspaces/{WS}/failures").json()["episodes"] if x["episode_id"] == ep.episode_id
+        )
         assert row["rescued"] and row["rescue"]["how"] == "stuck: freed the wrist"
 
 
@@ -162,11 +197,22 @@ def _console_run(site, person, *, episodes, episode_s=16.0):
     ladder = Ladder(sim_availability(in_episode=False))
     reset_stations()
     try:
-        r = run_rescue_session(platform, SimWiring(station="sim6"), workspace_id=WS, queue=RescueQueue(platform.meta, WS),
-                               ladder=ladder, rescuer=ConsoleRescuer(poll_s=0.05),
-                               settings=TakeoverSettings(leader_drive=True), stuck_after_s=1.0, episodes=episodes,
-                               episode_s=episode_s, leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
-                               sim_time=False, threaded=True, allow_fakes=True)
+        r = run_rescue_session(
+            platform,
+            SimWiring(station="sim6"),
+            workspace_id=WS,
+            queue=RescueQueue(platform.meta, WS),
+            ladder=ladder,
+            rescuer=ConsoleRescuer(poll_s=0.05),
+            settings=TakeoverSettings(leader_drive=True),
+            stuck_after_s=1.0,
+            episodes=episodes,
+            episode_s=episode_s,
+            leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
+            sim_time=False,
+            threaded=True,
+            allow_fakes=True,
+        )
     finally:
         reset_stations()
     t.join(30)

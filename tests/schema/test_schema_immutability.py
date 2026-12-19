@@ -1,4 +1,5 @@
 """Records cannot be changed behind validation: no in-place edits, no NaN, validated assignment, write-once."""
+
 import json
 import math
 
@@ -32,8 +33,17 @@ WRITE_ONCE = [c for c in BY_CLS if issubclass(c, WriteOnce)]
 
 
 def test_the_write_once_types():
-    assert set(WRITE_ONCE) == {Task, Recipe, StationSnapshot, DatasetRevision, Derivation, HeldOutSet, NormStats,
-                               TrialPlan, PlannerConfig}
+    assert set(WRITE_ONCE) == {
+        Task,
+        Recipe,
+        StationSnapshot,
+        DatasetRevision,
+        Derivation,
+        HeldOutSet,
+        NormStats,
+        TrialPlan,
+        PlannerConfig,
+    }
 
 
 # ---- NaN and infinity ----

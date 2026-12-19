@@ -2,6 +2,7 @@
 it is still the directory the cleanup decided on: inode, manifest export id and sha256, compared and deleted in one
 step under the parent lock that publish holds. The first two tests failed on 37e89c1; the last two hold that
 the cleanups still delete what they decided on."""
+
 import json
 import os
 
@@ -29,8 +30,7 @@ def permitted_revision(world, name):
     return world.revise([{"step": "curate"}], sessions=[world.ds.episode(ids[0]).session_id]).revision
 
 
-def test_a_stale_hidden_copy_cleanup_never_deletes_an_export_published_at_the_freed_name(world, tmp_path,
-                                                                                         monkeypatch):
+def test_a_stale_hidden_copy_cleanup_never_deletes_an_export_published_at_the_freed_name(world, tmp_path, monkeypatch):
     """Codex probe_hidden_cleanup_swap: a cleanup reads A's hidden copy, then another cleanup finishes A and a
     permitted export B is published at the freed hidden name (under the publish lock). The stale cleanup used to
     delete B, whose event still said dataset_exported."""
@@ -61,8 +61,9 @@ def test_a_stale_hidden_copy_cleanup_never_deletes_an_export_published_at_the_fr
     assert b.export_id in got[0]["detail"]
 
 
-def test_a_partial_sweep_never_deletes_a_directory_put_at_the_name_after_it_was_found_stale(world, tmp_path,
-                                                                                            monkeypatch):
+def test_a_partial_sweep_never_deletes_a_directory_put_at_the_name_after_it_was_found_stale(
+    world, tmp_path, monkeypatch
+):
     """A stale ``.partial`` directory is found (its process is gone), then something else is put at that name
     before the sweep deletes it. The sweep used to delete whatever was there by then."""
     rev = permitted_revision(world, "session-b")

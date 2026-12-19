@@ -7,6 +7,7 @@ follows from it, and the checkpoint can be checked again against an eligible bas
 the baseline's regression lands before the verdict commits (undecided), or after it (the verdict stands, and the
 restore still never brings the bad baseline back).
 """
+
 from __future__ import annotations
 
 import pytest
@@ -14,8 +15,18 @@ import test_review_a11_r1 as r1
 from test_review_a11_r1 import RULE, _check_c, _Platform, _verdict, _Wiring
 
 from rplat.improve.checkpoint import CheckpointRefused
-from rplat.improve.promote import (RESTORE_EVENT, RESTORE_REFUSED_EVENT, CheckRefused, PromotionRefused, append_check,
-                                   check_regression, history, promote, reconcile, station_default)
+from rplat.improve.promote import (
+    RESTORE_EVENT,
+    RESTORE_REFUSED_EVENT,
+    CheckRefused,
+    PromotionRefused,
+    append_check,
+    check_regression,
+    history,
+    promote,
+    reconcile,
+    station_default,
+)
 from rplat.schema import Event, Station, new_id
 
 
@@ -47,13 +58,21 @@ def _assert_undecided(meta, ws, sta, res, ra, rb, rc):
 
 
 @pytest.mark.parametrize("candidate_regressed", [True, False])
-def test_a_verdict_against_a_baseline_found_regressed_before_it_commits_decides_nothing(abc, monkeypatch,
-                                                                                         candidate_regressed):
+def test_a_verdict_against_a_baseline_found_regressed_before_it_commits_decides_nothing(
+    abc, monkeypatch, candidate_regressed
+):
     """Order 1: B's regression lands while C is checked against B. C's verdict, either way, is incomplete; a
     re-check compares C against A and decides."""
     meta, ws, sta, (ra, rb, rc), task = abc
-    res = _check_c(meta, ws, sta, task, monkeypatch, during=lambda: _verdict(meta, ws, sta, rb, True),
-                   baseline_only=candidate_regressed)
+    res = _check_c(
+        meta,
+        ws,
+        sta,
+        task,
+        monkeypatch,
+        during=lambda: _verdict(meta, ws, sta, rb, True),
+        baseline_only=candidate_regressed,
+    )
     _assert_undecided(meta, ws, sta, res, ra, rb, rc)
     again = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=candidate_regressed)
     assert again.baseline_id == ra.checkpoint_id and again.event.data["recorded_baseline_id"] == rb.checkpoint_id
@@ -93,7 +112,8 @@ def test_a_pass_committed_before_the_baseline_regressed_stands(abc, monkeypatch)
 
 
 def test_a_run_stopped_after_a_decisive_verdict_restores_a_clean_checkpoint_after_the_baseline_regressed(
-        abc, monkeypatch):
+    abc, monkeypatch
+):
     """The reconcile path after kill -9: C's regression against clean B is recorded, the run dies before its
     restore, B's regression lands, and the re-check restores A without trials (the verdict was decisive)."""
     import rplat.improve.promote as mod
@@ -108,15 +128,21 @@ def test_a_run_stopped_after_a_decisive_verdict_restores_a_clean_checkpoint_afte
         _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)
     monkeypatch.setattr(mod, "_restore", real)
     _verdict(meta, ws, sta, rb, True)
-    res = check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
-                           allow_fakes=True, runner=_no_trials)
+    res = check_regression(
+        _Platform(meta),
+        member_id=new_id("mem"),
+        workspace_id=ws,
+        rule=RULE,
+        wiring=_Wiring(),
+        allow_fakes=True,
+        runner=_no_trials,
+    )
     assert res.status == "regressed" and res.restored.checkpoint_id == ra.checkpoint_id
     assert any("already recorded" in r for r in res.reasons)
     assert station_default(meta, ws, sta.id) == ra.checkpoint_id
 
 
-def test_an_unstartable_candidate_judged_against_a_baseline_found_regressed_meanwhile_decides_nothing(
-        abc, monkeypatch):
+def test_an_unstartable_candidate_judged_against_a_baseline_found_regressed_meanwhile_decides_nothing(abc, monkeypatch):
     """The other verdict that is written without trials: the candidate fails its start verification. Its baseline
     went bad before the verdict committed, so it is incomplete too, and the re-check against A decides."""
     import rplat.improve.promote as mod
@@ -146,9 +172,18 @@ def test_every_verdict_writer_holds_the_rule(abc, regressed, baseline):
     meta, ws, sta, (ra, rb, rc), task = abc
     _verdict(meta, ws, sta, rb, True)
     base = {"bad": rb.checkpoint_id, "missing": None, "not_before": rc.checkpoint_id}[baseline]
-    ev = append_check(meta, workspace_id=ws, station_id=sta.id, data={
-        "promotion_id": rc.id, "checkpoint_id": rc.checkpoint_id, "baseline_id": base, "regressed": regressed,
-        "reasons": ["x"]})
+    ev = append_check(
+        meta,
+        workspace_id=ws,
+        station_id=sta.id,
+        data={
+            "promotion_id": rc.id,
+            "checkpoint_id": rc.checkpoint_id,
+            "baseline_id": base,
+            "regressed": regressed,
+            "reasons": ["x"],
+        },
+    )
     assert ev.data["regressed"] is None and ev.data["ineligible_baseline_id"] == base
     assert rc.checkpoint_id not in history(meta, ws, sta.id).regressed_checkpoints()
 
@@ -184,8 +219,15 @@ def test_any_recorded_regression_is_bad_whatever_a_later_verdict_says(abc, monke
     with pytest.raises(PromotionRefused, match="no restore of it is recorded"):
         station_default(meta, ws, sta.id)
     monkeypatch.setattr(mod, "_restore", real)
-    res = check_regression(_Platform(meta), member_id=new_id("mem"), workspace_id=ws, rule=RULE, wiring=_Wiring(),
-                           allow_fakes=True, runner=_no_trials)
+    res = check_regression(
+        _Platform(meta),
+        member_id=new_id("mem"),
+        workspace_id=ws,
+        rule=RULE,
+        wiring=_Wiring(),
+        allow_fakes=True,
+        runner=_no_trials,
+    )
     assert res.status == "regressed" and res.restored.checkpoint_id == rb.checkpoint_id
     assert station_default(meta, ws, sta.id) == rb.checkpoint_id
 
@@ -205,8 +247,14 @@ def test_a_checkpoint_with_a_recorded_regression_is_never_promoted_again(abc):
     meta, ws, sta, (ra, rb, rc), task = abc
     _verdict(meta, ws, sta, rb, True)
     with pytest.raises(PromotionRefused, match=f"{rb.checkpoint_id} has a recorded regression"):
-        promote(_Platform(meta), rb.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
-                allow_fakes=True)
+        promote(
+            _Platform(meta),
+            rb.checkpoint_id,
+            member_id=new_id("mem"),
+            workspace_id=ws,
+            wiring=_Wiring(),
+            allow_fakes=True,
+        )
     assert len(history(meta, ws, sta.id).rows) == 3
 
 
@@ -214,8 +262,9 @@ def test_a_promotion_is_never_its_own_baseline_and_its_check_never_crashes(abc, 
     """Lane 2: re-promoting A after an unchecked C recorded A as its own baseline, and the check crashed ("a
     contender is listed twice"). The baseline is the previous eligible checkpoint other than itself (B here)."""
     meta, ws, sta, (ra, rb, rc), task = abc
-    rec = promote(_Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
-                  allow_fakes=True)
+    rec = promote(
+        _Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(), allow_fakes=True
+    )
     assert rec.previous_checkpoint_id == rb.checkpoint_id != ra.checkpoint_id
     res = _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=False)
     assert res.status == "passed" and res.baseline_id == rb.checkpoint_id
@@ -224,8 +273,9 @@ def test_a_promotion_is_never_its_own_baseline_and_its_check_never_crashes(abc, 
 def test_a_promotion_with_no_other_eligible_checkpoint_is_a_starting_point_not_its_own_baseline(abc, monkeypatch):
     meta, ws, sta, (ra, rb, rc), task = abc
     _verdict(meta, ws, sta, rb, True)  # B bad, C unchecked: only A is clean
-    rec = promote(_Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(),
-                  allow_fakes=True)
+    rec = promote(
+        _Platform(meta), ra.checkpoint_id, member_id=new_id("mem"), workspace_id=ws, wiring=_Wiring(), allow_fakes=True
+    )
     assert rec.previous_checkpoint_id is None
     with pytest.raises(CheckRefused, match="starting point"):
         _check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=False)
@@ -233,9 +283,18 @@ def test_a_promotion_with_no_other_eligible_checkpoint_is_a_starting_point_not_i
 
 def test_a_check_whose_baseline_is_the_checked_checkpoint_decides_nothing(abc):
     meta, ws, sta, (ra, rb, rc), task = abc
-    ev = append_check(meta, workspace_id=ws, station_id=sta.id, data={
-        "promotion_id": rc.id, "checkpoint_id": rc.checkpoint_id, "baseline_id": rc.checkpoint_id, "regressed": True,
-        "reasons": ["x"]})
+    ev = append_check(
+        meta,
+        workspace_id=ws,
+        station_id=sta.id,
+        data={
+            "promotion_id": rc.id,
+            "checkpoint_id": rc.checkpoint_id,
+            "baseline_id": rc.checkpoint_id,
+            "regressed": True,
+            "reasons": ["x"],
+        },
+    )
     assert ev.data["regressed"] is None and "itself" in ev.data["reasons"][-1]
 
 
@@ -244,9 +303,15 @@ def test_the_losing_check_of_two_says_the_other_one_restored_and_is_not_critical
     critical restore_refused: it records that the other check already restored it, naming both."""
     meta, ws, sta, (ra, rb, rc), task = abc
     other = []
-    first = _check_c(meta, ws, sta, task, monkeypatch, baseline_only=True,
-                     during=lambda: other.append(_check_c(meta, ws, sta, task, monkeypatch, during=None,
-                                                          baseline_only=True)))
+    first = _check_c(
+        meta,
+        ws,
+        sta,
+        task,
+        monkeypatch,
+        baseline_only=True,
+        during=lambda: other.append(_check_c(meta, ws, sta, task, monkeypatch, during=None, baseline_only=True)),
+    )
     (winner,) = other
     assert winner.restored is not None and first.restored is None
     assert meta.find(Event, type=RESTORE_REFUSED_EVENT) == []
@@ -262,8 +327,18 @@ def test_the_losing_check_of_two_says_the_other_one_restored_and_is_not_critical
 # ---------------------------------------------------------------- money settings: quoted plain digits only
 
 
-@pytest.mark.parametrize("text", ["total_cap: 20:00", "total_cap: 017", "total_cap: 0x14", "total_cap: 1_000",
-                                  "total_cap: 20", "total_cap: 20.5", "ask_above: 3"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "total_cap: 20:00",
+        "total_cap: 017",
+        "total_cap: 0x14",
+        "total_cap: 1_000",
+        "total_cap: 20",
+        "total_cap: 20.5",
+        "ask_above: 3",
+    ],
+)
 def test_an_unquoted_yaml_number_is_refused_by_name(tmp_path, text):
     from rplat.improve.ledger import SpendPolicy
 
@@ -309,7 +384,10 @@ def _winner_dies_before_its_log(abc, monkeypatch, *, unstartable=False):
             pass
         monkeypatch.setattr(mod, "_log_restore", real_log)
 
-    if unstartable:  # both checks find C unstartable: no comparison on either; the winner runs before the loser's verdict
+    if (
+        unstartable
+    ):  # both checks find C unstartable: no comparison on either; the winner runs before the loser's verdict
+
         def verify(platform, ck, **k):
             if ck == rc.checkpoint_id:
                 raise CheckpointRefused(["sha256 does not match"])
@@ -341,8 +419,7 @@ def test_a_recovered_restore_names_the_check_that_committed_the_rollback_row(abc
     assert log.data["recovered"] is True and log.data["baseline_id"] == won["baseline_id"]
 
 
-def test_a_rollback_row_that_does_not_say_which_check_restored_it_is_logged_as_unknown_never_guessed(abc,
-                                                                                                    monkeypatch):
+def test_a_rollback_row_that_does_not_say_which_check_restored_it_is_logged_as_unknown_never_guessed(abc, monkeypatch):
     """Both checks found C unstartable (no comparison on either): the row cannot tell them apart, so the recovered
     log names no check and says so, rather than picking the latest verdict."""
     meta, ws, sta, won, loser = _winner_dies_before_its_log(abc, monkeypatch, unstartable=True)

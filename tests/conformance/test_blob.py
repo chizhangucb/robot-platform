@@ -1,4 +1,5 @@
 """Blob conformance: what every blob adapter (local, S3 under moto, real S3 or R2, fake) must do."""
+
 import pytest
 from harness import lacks, needs, slot_targets
 
@@ -58,8 +59,12 @@ def test_sizes_match_content(adapter):
 
 @pytest.mark.parametrize("bad", ["", "/abs", "a/../b", "..", "a//b", "./a", "a/", "a\\b", "a\x00b"])
 def test_bad_keys_are_refused_everywhere(adapter, bad):
-    for call in (lambda: adapter.put(bad, b"x"), lambda: adapter.get(bad), lambda: adapter.exists(bad),
-                 lambda: adapter.delete(bad)):
+    for call in (
+        lambda: adapter.put(bad, b"x"),
+        lambda: adapter.get(bad),
+        lambda: adapter.exists(bad),
+        lambda: adapter.delete(bad),
+    ):
         with pytest.raises(ValueError):
             call()
 

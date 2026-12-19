@@ -5,6 +5,7 @@
 - The first sim6 recordings (``.tmp/s1.mcap``, ``s2.mcap``, kept out of git): build a revision through the gate,
   trim, curate, split and stats; the audit passes with the stats recomputed; lineage reaches the raw file hash.
 """
+
 import json
 import re
 import sys
@@ -52,17 +53,28 @@ def test_live_20_sim_episodes_in_five_sessions_then_a_held_out_one_is_refused_an
     for p in paths:
         peek.ingest(p)
     first = sorted(peek.episodes(), key=lambda e: e.start_time_ns)[0].id  # held out: its whole session goes with it
-    recipe = {"name": "sim20", "task": new_id("task"), "sessions": [str(p) for p in paths],
-              "held_out": {"episodes": [first]},
-              "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.25, "seed": 1}}, {"step": "stats"}]}
+    recipe = {
+        "name": "sim20",
+        "task": new_id("task"),
+        "sessions": [str(p) for p in paths],
+        "held_out": {"episodes": [first]},
+        "steps": [
+            {"step": "integrity"},
+            {"step": "trim_idle"},
+            {"step": "curate"},
+            {"step": "split", "params": {"eval_fraction": 0.25, "seed": 1}},
+            {"step": "stats"},
+        ],
+    }
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
 
     code, out = run("--json", "data", "revise", "--recipe", str(f), "--member", new_id("mem"))
     assert code == 0, out
     made = json.loads(out)
-    print("\nrevise:", {k: made[k] for k in ("revision_id", "episodes", "train", "eval", "held_out_set_id", "stats_id")})
+    print(
+        "\nrevise:", {k: made[k] for k in ("revision_id", "episodes", "train", "eval", "held_out_set_id", "stats_id")}
+    )
     meta = Platform().meta
     held = meta.get(HeldOutSet, made["held_out_set_id"]).episode_ids
     assert len(held) == 4 and made["train"] > 0  # one episode held out, so its session of four is
@@ -92,8 +104,16 @@ def test_live_a_single_session_cannot_give_both_train_and_eval(tmp_path, monkeyp
     monkeypatch.setattr(sim, "GAP", 5)
     path = sim.record(tmp_path / "one.mcap", episodes=3)
     f = tmp_path / "recipe.yaml"
-    f.write_text(yaml.safe_dump({"name": "one", "task": new_id("task"), "sessions": [str(path)],
-                                 "steps": [{"step": "split", "params": {"eval_fraction": 0.34}}]}))
+    f.write_text(
+        yaml.safe_dump(
+            {
+                "name": "one",
+                "task": new_id("task"),
+                "sessions": [str(path)],
+                "steps": [{"step": "split", "params": {"eval_fraction": 0.34}}],
+            }
+        )
+    )
     code, out = run("data", "revise", "--recipe", str(f))
     print("\none session, train and eval:", out.strip().splitlines()[0][:160])
     assert code != 0 and "unit of separation is the raw session" in out
@@ -103,9 +123,18 @@ def test_live_a_single_session_cannot_give_both_train_and_eval(tmp_path, monkeyp
 def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_path):
     src = REAL / "s1.mcap"
     meta_head = SessionReader(src).meta
-    recipe = {"name": "real-s1", "task": new_id("task"), "sessions": [str(src)],
-              "steps": [{"step": "integrity"}, {"step": "trim_idle"}, {"step": "curate"},
-                        {"step": "split", "params": {"eval_fraction": 0.0}}, {"step": "stats"}]}  # one session: all train
+    recipe = {
+        "name": "real-s1",
+        "task": new_id("task"),
+        "sessions": [str(src)],
+        "steps": [
+            {"step": "integrity"},
+            {"step": "trim_idle"},
+            {"step": "curate"},
+            {"step": "split", "params": {"eval_fraction": 0.0}},
+            {"step": "stats"},
+        ],
+    }  # one session: all train
     f = tmp_path / "recipe.yaml"
     f.write_text(yaml.safe_dump(recipe))
     loader._CACHE.clear()
@@ -114,8 +143,10 @@ def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_
     took = time.perf_counter() - t0
     assert code == 0, out
     made = json.loads(out)
-    print(f"\nrevise real s1 ({SessionReader(src).path.stat().st_size // 10**6} MB, 3 episodes): {took:.1f} s,",
-          {k: made[k] for k in ("episodes", "train", "eval", "dropped")})
+    print(
+        f"\nrevise real s1 ({SessionReader(src).path.stat().st_size // 10**6} MB, 3 episodes): {took:.1f} s,",
+        {k: made[k] for k in ("episodes", "train", "eval", "dropped")},
+    )
     assert made["episodes"] == 3 and made["eval"] == 0 and made["stats_id"] and not made["dropped"]
     code, out = run("data", "audit", made["revision_id"], "--raw-dir", str(REAL))
     assert code == 0, out
@@ -126,8 +157,20 @@ def test_live_real_sim6_recording_revises_audits_and_traces_to_its_raw_hash(tmp_
     import hashlib
 
     assert info["sessions"][0]["raw_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
-    assert [n["derivation"]["operation"] for n in info["chain"]] == ["split", "curate", "trim_idle", "integrity",
-                                                                      "select"]
-    print("lineage:", " <- ".join(n["derivation"]["operation"] for n in info["chain"]), "<-",
-          info["sessions"][0]["session_id"], "raw sha256", info["sessions"][0]["raw_sha256"][:16], "matches the file")
+    assert [n["derivation"]["operation"] for n in info["chain"]] == [
+        "split",
+        "curate",
+        "trim_idle",
+        "integrity",
+        "select",
+    ]
+    print(
+        "lineage:",
+        " <- ".join(n["derivation"]["operation"] for n in info["chain"]),
+        "<-",
+        info["sessions"][0]["session_id"],
+        "raw sha256",
+        info["sessions"][0]["raw_sha256"][:16],
+        "matches the file",
+    )
     assert Platform().meta.get(DatasetRevision, made["revision_id"]).digest == made["digest"]

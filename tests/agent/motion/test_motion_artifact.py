@@ -1,5 +1,6 @@
 """C08: agent motion is an artifact, content-hashed, bound to one station and its calibration, and runs only after a
 person reviewed exactly its bytes."""
+
 from __future__ import annotations
 
 import json
@@ -19,8 +20,11 @@ def test_submit_stores_the_bytes_under_their_sha256_bound_to_the_calibration_now
     assert M.sha256_hex(data) == sha
     doc = M.parse_artifact(data)
     cals = {c.role: c.digest for c in enrolled.snap.calibrations}
-    assert doc["binding"] == {"snapshot_id": enrolled.snap.id, "calibrations": cals,
-                              "calibration_digest": M.digest_of(cals)}
+    assert doc["binding"] == {
+        "snapshot_id": enrolled.snap.id,
+        "calibrations": cals,
+        "calibration_digest": M.digest_of(cals),
+    }
     assert doc["station_id"] == enrolled.station.id and doc["author"]["kind"] == "agent"
     ev = platform.meta.get(Event, M.submitted_id(WS, sha))
     assert ev.type == M.EV_SUBMITTED and ev.data["sha256"] == sha and ev.data["dry_run"]["ok"]
@@ -63,8 +67,9 @@ def test_one_byte_changed_after_review_is_refused_before_anything_moves(platform
     assert motion_watch.starts == 0 and sessions(platform) == []
 
 
-def test_a_resubmitted_motion_one_byte_apart_is_another_artifact_nobody_reviewed(platform, approved, submit, run,
-                                                                                motion_watch, enrolled):
+def test_a_resubmitted_motion_one_byte_apart_is_another_artifact_nobody_reviewed(
+    platform, approved, submit, run, motion_watch, enrolled
+):
     other = submit(source(enrolled.start, speed=0.6))
     assert other != approved
     with pytest.raises(M.MotionRefused, match="not reviewed"):
@@ -76,8 +81,12 @@ def test_a_review_is_of_the_sha256_it_read_and_any_rejection_refuses(platform, a
     from rplat.schema import Event
 
     rv = [e for e in platform.meta.find(Event, type=M.EV_REVIEWED)]
-    assert len(rv) == 1 and rv[0].data == {"sha256": approved, "decision": "approved", "member_id": owner,
-                                           "station": "sim6"}
+    assert len(rv) == 1 and rv[0].data == {
+        "sha256": approved,
+        "decision": "approved",
+        "member_id": owner,
+        "station": "sim6",
+    }
     M.review(platform, approved, member_id=owner, workspace_id=WS, approve=False, env=NO_AGENT)
     with pytest.raises(M.MotionRefused, match="rejected"):
         run(approved)

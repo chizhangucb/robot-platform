@@ -1,4 +1,5 @@
 """B08 PR 29 round 1: each reviewer repro is a test."""
+
 import json
 
 import numpy as np
@@ -21,10 +22,14 @@ def test_base_key_manifest_matches_the_station_scene(sim6_scene):
 
 def test_level_by_deletion_is_refused(sim6_scene):
     """A scene cut down to three well-tagged values must not reach L2 or allow contact_outcome."""
-    tiny = Scene.build("sim6", {
-        "geometry.ball.radius_m": {"value": 0.02, "source": {"tag": "measured", "ref": "ruler"}},
-        "physics.ball.mass_kg": {"value": 0.02, "source": {"tag": "measured", "ref": "scale"}},
-        "cameras.front.fovy_deg": {"value": 55.0, "source": {"tag": "calibration", "ref": "cal"}}})
+    tiny = Scene.build(
+        "sim6",
+        {
+            "geometry.ball.radius_m": {"value": 0.02, "source": {"tag": "measured", "ref": "ruler"}},
+            "physics.ball.mass_kg": {"value": 0.02, "source": {"tag": "measured", "ref": "scale"}},
+            "cameras.front.fovy_deg": {"value": 55.0, "source": {"tag": "calibration", "ref": "cal"}},
+        },
+    )
     st, d = TwinState(), tiny.digest()
     geo = gates.geometry_gate(tiny, {"geometry.ball.radius_m": 0.02}, 0.001)
     assert not geo.passed and "geometry.table.pos_m" in geo.detail["uncovered"]  # the manifest's geometry is required
@@ -139,16 +144,32 @@ def test_an_incomplete_scene_gets_no_level_and_no_record(home):
     scene_file.write_text(Scene.build("sim6", raw).to_yaml())
     r = json.loads(run("--json", "twin", "status", "sim6").output)
     assert r["level"] is None and "missing" in r["to_reach_next"]["L1"][0]
-    assert [t.fidelity_level for t in Platform(Config.load()).meta.find(Twin)] == ["L1"]  # not overwritten with a made-up level
+    assert [t.fidelity_level for t in Platform(Config.load()).meta.find(Twin)] == [
+        "L1"
+    ]  # not overwritten with a made-up level
     assert r["record_level"] == "L1"  # the stale record is shown, not hidden
 
 
 def test_decide_runs_the_too_good_check(home):
     run("twin", "build", "sim6")
-    ok = run("twin", "decide", "sim6", "scripted_baseline_smoke", "--task", "t", "--successes", "6", "--n", "10",
-             "--reference-rate", "0.55")
+    ok = run(
+        "twin",
+        "decide",
+        "sim6",
+        "scripted_baseline_smoke",
+        "--task",
+        "t",
+        "--successes",
+        "6",
+        "--n",
+        "10",
+        "--reference-rate",
+        "0.55",
+    )
     assert ok.exit_code == 0 and "valid for scripted_baseline_smoke" in ok.output
     for extra in (["--hard"], ["--reference-rate", "0.5"], []):
-        bad = run("twin", "decide", "sim6", "scripted_baseline_smoke", "--task", "t", "--successes", "20", "--n", "20", *extra)
+        bad = run(
+            "twin", "decide", "sim6", "scripted_baseline_smoke", "--task", "t", "--successes", "20", "--n", "20", *extra
+        )
         assert bad.exit_code == 1 and "too good to be true" in bad.output, extra
     assert run("twin", "decide", "sim6", "scripted_baseline_smoke", "--successes", "6").exit_code == 2

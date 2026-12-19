@@ -1,4 +1,5 @@
 """B10: a seeded failure replays, a shifted action distribution is refused, generated source survives."""
+
 import json
 
 import pytest
@@ -39,8 +40,14 @@ def _l3():
 
 
 def _arm():
-    return DeviceBinding(role="follower", kind="arm", adapter="sim6", serial="sim6-follower",
-                         joint_names=JOINTS, command_space="joint_position")
+    return DeviceBinding(
+        role="follower",
+        kind="arm",
+        adapter="sim6",
+        serial="sim6-follower",
+        joint_names=JOINTS,
+        command_space="joint_position",
+    )
 
 
 @pytest.fixture
@@ -57,8 +64,9 @@ def grant(rig, episode_id: str, fmt: str) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "data"))
     from export_helpers import admin_of
 
-    rig.ds.index.add_label(episode_id, "allowed_export", fmt, member_id=admin_of(rig.platform.meta, rig.ws),
-                           meta=rig.platform.meta)
+    rig.ds.index.add_label(
+        episode_id, "allowed_export", fmt, member_id=admin_of(rig.platform.meta, rig.ws), meta=rig.platform.meta
+    )
 
 
 def make_rig(tmp_path):
@@ -67,39 +75,90 @@ def make_rig(tmp_path):
     platform = Platform.ephemeral(tmp_path)
     ws = new_id("ws")
     station = ensure_station(platform.meta, "sim6", ws)
-    snap = save_snapshot(platform.meta, station, StationSnapshot(
-        workspace_id=ws, station_id=station.id, version=1, devices=(_arm(),), control_hz=50.0))
+    snap = save_snapshot(
+        platform.meta,
+        station,
+        StationSnapshot(workspace_id=ws, station_id=station.id, version=1, devices=(_arm(),), control_hz=50.0),
+    )
     index = Index(tmp_path / "index")
     ds = Datasets.from_platform(platform, index=index)
     task = new_id("task")
     scene, state = _l3()
     from rplat.schema import Twin
-    twin = platform.meta.put(Twin(workspace_id=ws, station_id=station.id, fidelity_level="L3",
-                                 scene_digest=scene.digest()))
+
+    twin = platform.meta.put(
+        Twin(workspace_id=ws, station_id=station.id, fidelity_level="L3", scene_digest=scene.digest())
+    )
     ref = tmp_path / "real.mcap"
-    record_reference(ref, workspace_id=ws, station_id=station.id, snapshot_id=snap.id, snapshot_digest=snap.digest,
-                     task_id=task, seeds=(1, 2), steps=GEN_STEPS)
+    record_reference(
+        ref,
+        workspace_id=ws,
+        station_id=station.id,
+        snapshot_id=snap.id,
+        snapshot_digest=snap.digest,
+        task_id=task,
+        seeds=(1, 2),
+        steps=GEN_STEPS,
+    )
     report = gate_session(ref)
     assert not report.failed, report.failed
     ds.index.ingest(ref, raw_log_key=str(ref.resolve()))
     ds.paths[report.session_id] = ref
     ds.refresh()
-    done = revise(ds, RevisionRecipe.from_dict({
-        "name": "demos", "task": task, "sessions": [report.session_id],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}},
-                  {"step": "mix", "params": {"weights": {"real": 1.0}}}],
-    }))
-    return type("Rig", (), {"platform": platform, "ds": ds, "station": station, "snap": snap, "task": task,
-                            "scene": scene, "state": state, "twin": twin, "rev": done.revision, "ws": ws,
-                            "home": tmp_path})()
+    done = revise(
+        ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "demos",
+                "task": task,
+                "sessions": [report.session_id],
+                "steps": [
+                    {"step": "split", "params": {"eval_fraction": 0}},
+                    {"step": "mix", "params": {"weights": {"real": 1.0}}},
+                ],
+            }
+        ),
+    )
+    return type(
+        "Rig",
+        (),
+        {
+            "platform": platform,
+            "ds": ds,
+            "station": station,
+            "snap": snap,
+            "task": task,
+            "scene": scene,
+            "state": state,
+            "twin": twin,
+            "rev": done.revision,
+            "ws": ws,
+            "home": tmp_path,
+        },
+    )()
 
 
 def _gen(rig, **kw):
-    settings = GeneratorSettings(seed=kw.pop("seed", 1), count=kw.pop("count", 2), steps=kw.pop("steps", GEN_STEPS),
-                                 shift_joint=kw.pop("shift_joint", None), shift_rad=kw.pop("shift_rad", 0.0))
-    return generate(rig.ds, rig.rev, rig.scene, rig.state, settings, twin_id=rig.twin.id,
-                    out_dir=rig.home / "sessions", station_id=rig.station.id, snapshot_id=rig.snap.id,
-                    snapshot_digest=rig.snap.digest, **kw)
+    settings = GeneratorSettings(
+        seed=kw.pop("seed", 1),
+        count=kw.pop("count", 2),
+        steps=kw.pop("steps", GEN_STEPS),
+        shift_joint=kw.pop("shift_joint", None),
+        shift_rad=kw.pop("shift_rad", 0.0),
+    )
+    return generate(
+        rig.ds,
+        rig.rev,
+        rig.scene,
+        rig.state,
+        settings,
+        twin_id=rig.twin.id,
+        out_dir=rig.home / "sessions",
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        **kw,
+    )
 
 
 def test_l1_refuses_failure_reproduction_by_name(sim6_scene, monkeypatch):
@@ -115,30 +174,66 @@ def test_l2_refuses_cotraining_by_name(sim6_scene, tmp_path):
     state = TwinState()
     run_all(scene, state, image=False)
     with pytest.raises(VerdictRefused, match="cotraining_data"):
-        generate(None, None, scene, state, GeneratorSettings(seed=1, count=1, steps=4),
-                 twin_id="tw_0000000000000001", out_dir=tmp_path, station_id="sta", snapshot_id="snap",
-                 snapshot_digest="ab" * 32)
+        generate(
+            None,
+            None,
+            scene,
+            state,
+            GeneratorSettings(seed=1, count=1, steps=4),
+            twin_id="tw_0000000000000001",
+            out_dir=tmp_path,
+            station_id="sta",
+            snapshot_id="snap",
+            snapshot_digest="ab" * 32,
+        )
 
 
 def test_missing_real_demos_are_refused(rig, tmp_path):
     path = tmp_path / "sim.mcap"
-    record_failure(path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-                   snapshot_digest=rig.snap.digest, task_id=rig.task, seed=FAIL_SEED, steps=8)
+    record_failure(
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seed=FAIL_SEED,
+        steps=8,
+    )
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     from rplat.data.session import SessionReader
+
     sid = SessionReader(path).meta.session_id
     rig.ds.paths[sid] = path
     rig.ds.refresh()
-    rev = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "sim-only", "task": rig.task, "sessions": [sid],
-        "steps": [{"step": "split", "params": {"eval_fraction": 0}},
-                  {"step": "mix", "params": {"weights": {"sim": 1.0}}}],
-    })).revision
+    rev = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "sim-only",
+                "task": rig.task,
+                "sessions": [sid],
+                "steps": [
+                    {"step": "split", "params": {"eval_fraction": 0}},
+                    {"step": "mix", "params": {"weights": {"sim": 1.0}}},
+                ],
+            }
+        ),
+    ).revision
     before = list((rig.home / "sessions").glob("*.mcap")) if (rig.home / "sessions").exists() else []
     with pytest.raises(GenerateRefused, match="no real demos"):
-        generate(rig.ds, rev, rig.scene, rig.state, GeneratorSettings(seed=1, count=1, steps=GEN_STEPS),
-                 twin_id=rig.twin.id, out_dir=rig.home / "sessions", station_id=rig.station.id,
-                 snapshot_id=rig.snap.id, snapshot_digest=rig.snap.digest)
+        generate(
+            rig.ds,
+            rev,
+            rig.scene,
+            rig.state,
+            GeneratorSettings(seed=1, count=1, steps=GEN_STEPS),
+            twin_id=rig.twin.id,
+            out_dir=rig.home / "sessions",
+            station_id=rig.station.id,
+            snapshot_id=rig.snap.id,
+            snapshot_digest=rig.snap.digest,
+        )
     after = list((rig.home / "sessions").glob("*.mcap")) if (rig.home / "sessions").exists() else []
     assert after == before
 
@@ -188,17 +283,27 @@ def test_source_survives_revise_split_and_export(rig, tmp_path):
     for eid in done.episode_ids:
         grant(rig, eid, "rlds")
     rig.ds.refresh()
-    revised = revise(rig.ds, RevisionRecipe.from_dict({
-        "name": "derived", "task": rig.task, "sessions": [done.session_id],
-        "steps": [{"step": "trim_idle", "params": {"pad_frames": 1, "min_frames": 2}},
-                  {"step": "split", "params": {"eval_fraction": 0}}],
-    }))
+    revised = revise(
+        rig.ds,
+        RevisionRecipe.from_dict(
+            {
+                "name": "derived",
+                "task": rig.task,
+                "sessions": [done.session_id],
+                "steps": [
+                    {"step": "trim_idle", "params": {"pad_frames": 1, "min_frames": 2}},
+                    {"step": "split", "params": {"eval_fraction": 0}},
+                ],
+            }
+        ),
+    )
     derived = [rig.ds.episode(i) for i in revised.revision.episode_ids]
     assert derived and all(e.derived_from for e in derived)
     assert {e.source for e in derived} == {"generated"}
     assert {e.rights.provenance for e in derived} == {done.provenance}
     assert "generated" in revised.revision.mix or revised.revision.mix == {}
     from rplat.data.export import export_revision
+
     out = tmp_path / "export"
     export_revision(rig.ds, revised.revision, "rlds", out, fps=50)
     manifest = json.loads((out / "rplat_export.json").read_text())
@@ -211,8 +316,15 @@ def test_source_survives_revise_split_and_export(rig, tmp_path):
 def test_a_seeded_failure_reproduces(rig):
     path = rig.home / "fail.mcap"
     _sid, eid, ball, success = record_failure(
-        path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest, task_id=rig.task, seed=FAIL_SEED, steps=FULL_STEPS)
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seed=FAIL_SEED,
+        steps=FULL_STEPS,
+    )
     assert success is False
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.index.set_outcome(eid, "failure")
@@ -220,9 +332,19 @@ def test_a_seeded_failure_reproduces(rig):
     rig.ds.refresh()
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
+
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
+    result = reproduce(
+        rig.scene,
+        rig.state,
+        ep,
+        recorded.actions,
+        twin_id=rig.twin.id,
+        hz=recorded.hz,
+        times_ns=recorded.times_ns,
+        station_id=rig.station.id,
+        states=recorded.states,
+    )
     assert result.reproduced is True
     assert result.replay_succeeded is False
     assert result.seed == FAIL_SEED
@@ -232,17 +354,34 @@ def test_a_seeded_failure_reproduces(rig):
 def test_a_success_labeled_as_failure_does_not_count(rig):
     path = rig.home / "ok.mcap"
     _sid, eid, _ball, success = record_failure(
-        path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest, task_id=rig.task, seed=0, steps=FULL_STEPS)
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seed=0,
+        steps=FULL_STEPS,
+    )
     assert success is True
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.index.set_outcome(eid, "failure")
     rig.ds.paths[_sid] = path
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
+
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
+    result = reproduce(
+        rig.scene,
+        rig.state,
+        ep,
+        recorded.actions,
+        twin_id=rig.twin.id,
+        hz=recorded.hz,
+        times_ns=recorded.times_ns,
+        station_id=rig.station.id,
+        states=recorded.states,
+    )
     assert result.reproduced is False
     assert "succeeded" in result.reason
 
@@ -250,24 +389,45 @@ def test_a_success_labeled_as_failure_does_not_count(rig):
 def test_unknown_outcome_and_blank_condition_are_refused(rig):
     path = rig.home / "unk.mcap"
     _sid, eid, _ball, _ok = record_failure(
-        path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest, task_id=rig.task, seed=FAIL_SEED, steps=8)
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seed=FAIL_SEED,
+        steps=8,
+    )
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.paths[_sid] = path
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
+
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     with pytest.raises(ReproduceRefused, match="outcome is 'unknown'"):
-        reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
+        reproduce(
+            rig.scene,
+            rig.state,
+            ep,
+            recorded.actions,
+            twin_id=rig.twin.id,
+            hz=recorded.hz,
+            times_ns=recorded.times_ns,
+            station_id=rig.station.id,
+            states=recorded.states,
+        )
 
 
 def test_a_provenance_that_does_not_name_the_twin_is_refused():
     from rplat.data.index import _episode_rights
     from rplat.data.session import SessionError
 
-    sd = {"provenance": "sim:not-a-twin:scene:abcd:generator:efgh", "license": "internal",
-          "owner": "rplat", "consent": "sim-generated"}
+    sd = {
+        "provenance": "sim:not-a-twin:scene:abcd:generator:efgh",
+        "license": "internal",
+        "owner": "rplat",
+        "consent": "sim-generated",
+    }
     with pytest.raises(SessionError, match="provenance"):
         _episode_rights(sd, "generated", "sim", "ep_x")
 
@@ -287,8 +447,13 @@ def test_generated_restrictions_that_are_null_are_refused():
     from rplat.data.index import _episode_rights
     from rplat.data.session import SessionError
 
-    sd = {"provenance": "sim:twin:tw_1:scene:" + "ab" * 32 + ":generator:" + "cd" * 32,
-          "license": "internal", "owner": "rplat", "consent": "sim-generated", "restrictions": None}
+    sd = {
+        "provenance": "sim:twin:tw_1:scene:" + "ab" * 32 + ":generator:" + "cd" * 32,
+        "license": "internal",
+        "owner": "rplat",
+        "consent": "sim-generated",
+        "restrictions": None,
+    }
     with pytest.raises(SessionError, match="restrictions"):
         _episode_rights(sd, "generated", "sim", "ep_x")
 
@@ -318,6 +483,7 @@ def test_a_preexisting_draft_is_not_deleted(rig, monkeypatch):
 
 def test_a_derivation_failure_leaves_no_published_session(rig, monkeypatch):
     from rplat.schema import Derivation
+
     put = rig.ds.meta.put
 
     def deny(record):
@@ -347,6 +513,7 @@ def test_a_demo_flagged_invalid_before_commit_is_refused(rig):
 
 def test_a_demo_changed_during_the_write_is_refused(rig, monkeypatch):
     import rplat.twin.generate as mod
+
     write = mod._write_generated
 
     def change_after_write(*args, **kwargs):
@@ -365,18 +532,36 @@ def test_a_demo_changed_during_the_write_is_refused(rig, monkeypatch):
 def test_replay_uses_the_recorded_rate(rig):
     path = rig.home / "failure25hz.mcap"
     _sid, eid, _ball, succeeded = record_failure(
-        path, workspace_id=rig.ws, station_id=rig.station.id, snapshot_id=rig.snap.id,
-        snapshot_digest=rig.snap.digest, task_id=rig.task, seed=0, steps=FULL_STEPS, hz=25)
+        path,
+        workspace_id=rig.ws,
+        station_id=rig.station.id,
+        snapshot_id=rig.snap.id,
+        snapshot_digest=rig.snap.digest,
+        task_id=rig.task,
+        seed=0,
+        steps=FULL_STEPS,
+        hz=25,
+    )
     assert succeeded is False
     rig.ds.index.ingest(path, raw_log_key=str(path.resolve()))
     rig.ds.index.set_outcome(eid, "failure")
     rig.ds.paths[_sid] = path
     ep = rig.ds.index.episode(eid)
     from rplat.twin.reproduce import actions_of
+
     recorded = actions_of(ep, path, rig.ds.expected_sha256(_sid))
     assert recorded.hz == pytest.approx(25.0)
-    result = reproduce(rig.scene, rig.state, ep, recorded.actions, twin_id=rig.twin.id, hz=recorded.hz,
-                       times_ns=recorded.times_ns, station_id=rig.station.id, states=recorded.states)
+    result = reproduce(
+        rig.scene,
+        rig.state,
+        ep,
+        recorded.actions,
+        twin_id=rig.twin.id,
+        hz=recorded.hz,
+        times_ns=recorded.times_ns,
+        station_id=rig.station.id,
+        states=recorded.states,
+    )
     assert result.reproduced is True
     assert result.replay_succeeded is False
 
@@ -385,6 +570,7 @@ def test_generation_runs_the_assessed_scene_physics(rig, monkeypatch):
     from b08_helpers import run_all
 
     from rplat.adapters.data_source import sim_generator
+
     target = float(rig.scene.values["physics.ball.mass_kg"].value) * 2
     rig.scene = rig.scene.with_value("physics.ball.mass_kg", target, "identified", "review-fit")
     rig.state = TwinState()
@@ -404,8 +590,15 @@ def test_generation_runs_the_assessed_scene_physics(rig, monkeypatch):
 
 def test_generated_without_provenance_is_not_indexed(tmp_path):
     clock = Clock()
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode="sim", started_at_ns=clock.t)
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ab" * 32,
+        mode="sim",
+        started_at_ns=clock.t,
+    )
     path = tmp_path / "bare.mcap"
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm("follower", JOINTS, 50.0)

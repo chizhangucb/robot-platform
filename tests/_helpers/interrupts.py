@@ -1,4 +1,5 @@
 """A Ctrl-C injected at a chosen line (tests/sim, tests/station: the sim camera worker's open and close)."""
+
 import dis
 
 _NOP = dis.opmap["NOP"]
@@ -15,8 +16,7 @@ def interrupt_at_line(k: int, files: set[str]):
     lines: set[tuple[int, int]] = set()
 
     def local(frame, event, arg):
-        if event == "line" and (id(frame), frame.f_lineno) not in lines \
-                and frame.f_code.co_code[frame.f_lasti] != _NOP:
+        if event == "line" and (id(frame), frame.f_lineno) not in lines and frame.f_code.co_code[frame.f_lasti] != _NOP:
             lines.add((id(frame), frame.f_lineno))
             seen[0] += 1
             if seen[0] == k:

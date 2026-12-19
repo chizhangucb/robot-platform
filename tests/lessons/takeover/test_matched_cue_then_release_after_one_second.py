@@ -1,11 +1,11 @@
 """Lesson (takeover): a matched cue, then the leader is released 1 s later."""
+
 from takeover_kit import RATE, ScriptedOperator, events, rig
 
 
 def test_the_match_is_cued_and_the_leader_released_one_second_after(tmp_path):
     cues = []
-    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=5.0,
-            on_cue=lambda: cues.append(r.device.torque))
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 1.0), episode_s=5.0, on_cue=lambda: cues.append(r.device.torque))
     r.run()
     assert cues == [True]  # cued once, with the leader still held
     log = {e["to"]: e for e in r.machine.log}

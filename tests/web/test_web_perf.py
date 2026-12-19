@@ -3,6 +3,7 @@
 Server time is the app's own handling, measured in process (no network): the slowest of five loads per screen, after
 one warm-up. Runs in the serial timing job (the module name says perf). The load average is printed beside it.
 """
+
 from __future__ import annotations
 
 import os
@@ -20,11 +21,18 @@ def test_every_screen_loads_within_budget_on_the_seeded_store(site):
     rnd = next(r for r in site.plat.meta.find(Round) if r.workspace_id == WS)
     cmp_ = site.plat.meta.get(Comparison, rnd.comparison_id)
     sid = site.station_id
-    pages = ["/web", f"/web/workspaces/{WS}/stations", f"/web/workspaces/{WS}/stations/{sid}",
-             f"/web/workspaces/{WS}/stations/{sid}/sessions", f"/web/workspaces/{WS}/rounds",
-             f"/web/workspaces/{WS}/rounds/{rnd.id}", f"/web/workspaces/{WS}/comparisons",
-             f"/web/workspaces/{WS}/comparisons/{cmp_.id}", f"/web/workspaces/{WS}/lineage/{cmp_.id}",
-             f"/web/workspaces/{WS}/lineage/{sid}?impact=true"]
+    pages = [
+        "/web",
+        f"/web/workspaces/{WS}/stations",
+        f"/web/workspaces/{WS}/stations/{sid}",
+        f"/web/workspaces/{WS}/stations/{sid}/sessions",
+        f"/web/workspaces/{WS}/rounds",
+        f"/web/workspaces/{WS}/rounds/{rnd.id}",
+        f"/web/workspaces/{WS}/comparisons",
+        f"/web/workspaces/{WS}/comparisons/{cmp_.id}",
+        f"/web/workspaces/{WS}/lineage/{cmp_.id}",
+        f"/web/workspaces/{WS}/lineage/{sid}?impact=true",
+    ]
     load = os.getloadavg()[0]
     worst = {}
     for path in pages:

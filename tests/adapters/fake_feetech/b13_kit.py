@@ -4,6 +4,7 @@
 System 0 treats them exactly as real hardware: it needs a station, a workspace, the real clocks and a start token.
 Not a test file.
 """
+
 from __future__ import annotations
 
 import time
@@ -51,9 +52,15 @@ class EveryStation(dict):
 
 def token(station_id: str, workspace_id: str, session_id: str | None = None) -> StartToken:
     now = time.time_ns()
-    return StartToken(workspace_id=workspace_id, station_id=station_id, member_id=new_id("mem"),
-                      session_id=session_id, method="station_button", issued_at_ns=now - 1,
-                      expires_at_ns=now + 60_000_000_000)
+    return StartToken(
+        workspace_id=workspace_id,
+        station_id=station_id,
+        member_id=new_id("mem"),
+        session_id=session_id,
+        method="station_button",
+        issued_at_ns=now - 1,
+        expires_at_ns=now + 60_000_000_000,
+    )
 
 
 def limits(robot, **kw) -> SafetyLimits:
@@ -74,8 +81,18 @@ def rad_per_tick() -> float:
 RATE = 30.0
 HOLD = (0.3, -0.2, 0.4, 0.1, 0.0, 0.3)  # where the policy keeps the follower
 HAND = (0.1, 0.1, 0.2, -0.1, 0.1, 0.5)  # where the person's hand takes the leader once it is released
-FULL = ["sync", "cued", "blend_in", "takeover_start", "correcting", "handback", "wait_policy", "policy_reset",
-        "blend_out", "autonomous"]
+FULL = [
+    "sync",
+    "cued",
+    "blend_in",
+    "takeover_start",
+    "correcting",
+    "handback",
+    "wait_policy",
+    "policy_reset",
+    "blend_out",
+    "autonomous",
+]
 
 
 def holds_policy(role: str):
@@ -94,8 +111,11 @@ def holds_policy(role: str):
             return (ObservationPart(key=f"{role}/joint_states", kind="joint_state", role=role, shape=(6,)),)
 
         def action_spec(self):
-            return ActionSpec(parts=[ActionPart(arm=role, space="joint_position", reference="absolute", units="rad",
-                                                components=JOINTS)])
+            return ActionSpec(
+                parts=[
+                    ActionPart(arm=role, space="joint_position", reference="absolute", units="rad", components=JOINTS)
+                ]
+            )
 
         def load(self, artifact_path):
             pass
@@ -105,8 +125,12 @@ def holds_policy(role: str):
 
         def infer(self, inp):
             check_input(self.observation_spec(), inp)
-            return ActionChunk(names=self.action_spec().names, horizon=self.horizon, dt=self.dt,
-                               data=tuple(float(x) for _ in range(self.horizon) for x in HOLD))
+            return ActionChunk(
+                names=self.action_spec().names,
+                horizon=self.horizon,
+                dt=self.dt,
+                data=tuple(float(x) for _ in range(self.horizon) for x in HOLD),
+            )
 
     return _Holds()
 
@@ -122,9 +146,19 @@ def _holding() -> bool:
     return True
 
 
-def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_step: float = 0.05,
-                 hand_speed_rad_s: float = 0.4, on_cue=None, script=None, pedal=_holding, leader_drive: bool = True,
-                 hand=HAND):
+def run_takeover(
+    tmp_path,
+    *,
+    operator=(1.0, 1.5),
+    episode_s: float = 7.0,
+    max_step: float = 0.05,
+    hand_speed_rad_s: float = 0.4,
+    on_cue=None,
+    script=None,
+    pedal=_holding,
+    leader_drive: bool = True,
+    hand=HAND,
+):
     """One episode on a real clock: the real-flagged SO-101 follower and leader adapters, each on its own fake bus,
     System 0 holding both (so a start token is needed), a policy holding ``HOLD``, and a scripted person taking the
     arm over ``operator[0]`` s in and handing back after ``operator[1]`` s of correcting. ``script(machine, leader)``
@@ -143,14 +177,23 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
     leader = BenchLeader(leader_bus, arm="follower", pedal=pedal)
     robot.connect()
     leader.connect()
-    prof = safety_profile(robot.equipment(), {"safe_pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.05], "max_step": max_step,
-                                              "watchdog_s": 0.5})
+    prof = safety_profile(
+        robot.equipment(), {"safe_pose": [0.0, 0.0, 0.0, 0.0, 0.0, 0.05], "max_step": max_step, "watchdog_s": 0.5}
+    )
     lim = limits_from_profile(prof, robot.equipment())
     clock = RealClock()
     now_ns = lambda: clock.mono_ns() + clock.offset_ns  # noqa: E731
     sta, ws, ses = new_id("sta"), new_id("ws"), new_id("ses")
-    meta = SessionMeta(session_id=ses, workspace_id=ws, station_id=sta, snapshot_id=new_id("snap"),
-                       snapshot_digest="0" * 64, mode="sim", planner_adapter="none", started_at_ns=now_ns())
+    meta = SessionMeta(
+        session_id=ses,
+        workspace_id=ws,
+        station_id=sta,
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        planner_adapter="none",
+        started_at_ns=now_ns(),
+    )
     path = tmp_path / f"{ses}.mcap"
     writer = SessionWriter(path, meta, clock_ns=now_ns)
     holder = {}
@@ -164,17 +207,28 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
     s0 = System0(robot, lim, station_id=sta, workspace_id=ws, session_id=ses, teleop=leader, on_event=on_event)
     pol = holds_policy("follower")
     ck = checkpoint_for(pol, "test", 5, task_id=new_id("task"), workspace_id=ws)
-    machine = Takeover(leader, TakeoverSettings(leader_drive=leader_drive), operator=ScriptedOperator(*operator),
-                       on_cue=on_cue)
+    machine = Takeover(
+        leader, TakeoverSettings(leader_drive=leader_drive), operator=ScriptedOperator(*operator), on_cue=on_cue
+    )
     tokens = []
 
     def token_for(i):
         tokens.append(token(sta, ws, ses))
         return tokens[-1]
 
-    loop = TakeoverLoop(robot=robot, system0=s0, policy=pol, writer=writer, profile=prof,
-                        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=episode_s), clock=clock,
-                        checkpoint=ck, threaded=False, token_for=token_for, takeover=machine)
+    loop = TakeoverLoop(
+        robot=robot,
+        system0=s0,
+        policy=pol,
+        writer=writer,
+        profile=prof,
+        settings=LoopSettings(rate_hz=RATE, steps_per_call=5, episode_s=episode_s),
+        clock=clock,
+        checkpoint=ck,
+        threaded=False,
+        token_for=token_for,
+        takeover=machine,
+    )
     holder["loop"] = loop
     loop.setup()
     if script is not None:
@@ -183,6 +237,17 @@ def run_takeover(tmp_path, *, operator=(1.0, 1.5), episode_s: float = 7.0, max_s
         result = loop.run_episode()
     finally:
         writer.close()
-    return {"result": result, "s0": s0, "s0_log": s0_log, "machine": machine, "robot": robot, "leader": leader,
-            "follower_bus": follower_bus, "leader_bus": leader_bus, "limits": lim, "tokens": tokens,
-            "report": handover_report(path, lim.max_step), "path": path}
+    return {
+        "result": result,
+        "s0": s0,
+        "s0_log": s0_log,
+        "machine": machine,
+        "robot": robot,
+        "leader": leader,
+        "follower_bus": follower_bus,
+        "leader_bus": leader_bus,
+        "limits": lim,
+        "tokens": tokens,
+        "report": handover_report(path, lim.max_step),
+        "path": path,
+    }

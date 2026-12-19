@@ -3,6 +3,7 @@
 Caching, failing closed when Supabase is down, keys kept as hashes, links pasted whole, no mail in test mode,
 and the migration that keeps every table away from Supabase's REST API.
 """
+
 import re
 from pathlib import Path
 
@@ -23,8 +24,13 @@ def stub():
 
 
 def make(stub, **kw):
-    return SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.service_key,
-                         transport=stub.transport(), **kw)
+    return SupabaseLogin(
+        url="http://supabase.stub",
+        anon_key=stub.anon_key,
+        service_key=stub.service_key,
+        transport=stub.transport(),
+        **kw,
+    )
 
 
 @pytest.fixture
@@ -80,6 +86,7 @@ def test_supabase_down_is_not_a_pass(sb, stub):
 
 def test_supabase_down_refuses_api_callers_and_is_logged(stub, tmp_path, caplog):
     from rplat.platform import Platform
+
     sb = make(stub)
     s = signin(sb, stub)
     fresh = make(stub)
@@ -119,8 +126,7 @@ def test_agent_keys_are_kept_as_hashes_and_revoked_everywhere(stub):
         other.verify(key)
 
 
-@pytest.mark.parametrize("bad", ["rpk_", "rpk_0123456789abcdef_short", "rpk_zz23456789abcdef_" + "a" * 43,
-                                 "x" * 9000])
+@pytest.mark.parametrize("bad", ["rpk_", "rpk_0123456789abcdef_short", "rpk_zz23456789abcdef_" + "a" * 43, "x" * 9000])
 def test_malformed_keys_and_huge_tokens_are_refused_without_a_lookup(sb, stub, bad):
     with pytest.raises(AuthError):
         sb.verify(bad)
@@ -136,8 +142,9 @@ def test_a_guessed_key_id_with_the_wrong_secret_is_refused(sb, stub):
 
 
 def test_only_the_service_key_reaches_the_keys_table(stub):
-    anon_only = SupabaseLogin(url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.anon_key,
-                              transport=stub.transport())
+    anon_only = SupabaseLogin(
+        url="http://supabase.stub", anon_key=stub.anon_key, service_key=stub.anon_key, transport=stub.transport()
+    )
     with pytest.raises(LoginUnavailable):
         anon_only.issue_agent_key("agent:a")
     key = make(stub).issue_agent_key("agent:a")
@@ -161,11 +168,14 @@ def test_keys_never_show_in_repr(sb):
 
 def test_api_keys_are_not_secrets_in_the_repo_but_env_names():
     from rplat.adapters.login.supabase import SupabaseLogin as S
+
     assert S.REQUIRES == ("env:SUPABASE_URL", "env:SUPABASE_ANON_KEY", "env:SUPABASE_SERVICE_ROLE_KEY")
 
 
-@pytest.mark.skip(reason="Google sign-in waits for Chi to approve the OAuth client (build plan, gates). "
-                         "The login slot already knows the flag-only capability 'google'; no adapter declares it.")
+@pytest.mark.skip(
+    reason="Google sign-in waits for Chi to approve the OAuth client (build plan, gates). "
+    "The login slot already knows the flag-only capability 'google'; no adapter declares it."
+)
 def test_google_sign_in():
     pass
 

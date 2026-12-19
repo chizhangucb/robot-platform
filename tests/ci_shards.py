@@ -113,17 +113,25 @@ def load_durations(path: Path = DURATIONS, *, modules: bool = False) -> dict[str
     except (OSError, ValueError) as e:
         raise pytest.UsageError(f"{what} unreadable: {path}: {e}") from None
     if not isinstance(data, dict) or not data:
-        raise pytest.UsageError(f"{what} must be a non-empty mapping of {'module' if modules else 'node'} id to "
-                                f"seconds: {path}")
+        raise pytest.UsageError(
+            f"{what} must be a non-empty mapping of {'module' if modules else 'node'} id to seconds: {path}"
+        )
     for k, v in data.items():
-        if not (isinstance(k, str) and (_is_module_id(k) if modules else "::" in k)
-                and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0):
+        if not (
+            isinstance(k, str)
+            and (_is_module_id(k) if modules else "::" in k)
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+            and math.isfinite(v)
+            and v > 0
+        ):
             raise pytest.UsageError(f"{what}: bad entry {k!r}: {v!r} in {path}")
     return {k: float(v) for k, v in data.items()}
 
 
-def pack(nodeids: list[str], n: int, durations: dict[str, float], pinned: set[str] = frozenset(),
-         default: float = DEFAULT_S) -> dict[str, int]:
+def pack(
+    nodeids: list[str], n: int, durations: dict[str, float], pinned: set[str] = frozenset(), default: float = DEFAULT_S
+) -> dict[str, int]:
     """1-based shard per node id (or module id): ``pinned`` all in shard 1, then the rest longest first, each into
     the shard with the least time so far. One not in ``durations`` counts ``default``."""
     load = [0.0] * n
@@ -139,8 +147,12 @@ def pack(nodeids: list[str], n: int, durations: dict[str, float], pinned: set[st
 
 
 def pytest_addoption(parser):
-    parser.addoption("--shard", default=None, metavar="K/N",
-                     help="run only the test modules in shard K of N (CI splits the suite this way)")
+    parser.addoption(
+        "--shard",
+        default=None,
+        metavar="K/N",
+        help="run only the test modules in shard K of N (CI splits the suite this way)",
+    )
 
 
 def pytest_configure(config):
@@ -194,8 +206,11 @@ def pytest_collection_modifyitems(config, items):
         budget = {i.nodeid for i in timing if any(i.get_closest_marker(m) is not None for m in perf_retry.MARKS)}
         packed.update(pack([i.nodeid for i in timing], n, load_durations(), budget))
         # the rest by module: a module's tests stay together (its module fixtures run once per shard)
-        mods = {(Path(i.fspath), group): module_id(Path(i.fspath)) for i in items
-                if not cache[Path(i.fspath)] and (i.nodeid in slow) == group}
+        mods = {
+            (Path(i.fspath), group): module_id(Path(i.fspath))
+            for i in items
+            if not cache[Path(i.fspath)] and (i.nodeid in slow) == group
+        }
         rest.update(mods)
         packed_mods = pack(list(mods.values()), n, rest_durations(slow=group), default=REST_DEFAULT_S)
         by_module.update({f"{group}:{m}": v for m, v in packed_mods.items()})

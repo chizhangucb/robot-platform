@@ -1,4 +1,5 @@
 """What a caller sees from the API: health is open, everything else needs login, it starts offline."""
+
 import re
 
 import pytest
@@ -15,12 +16,14 @@ from typer.testing import CliRunner
 
 def _person(login, subject):
     from rplat.slots import Identity
+
     return login._issue(Identity(subject=subject, kind="person")).token
 
 
 @pytest.fixture
 def parts(tmp_path):
     from rplat.adapters.login.fake import FakeLogin
+
     return Platform.ephemeral(tmp_path), FakeLogin()
 
 
@@ -78,6 +81,7 @@ def test_fake_login_needs_its_own_flag(monkeypatch):
 
 def test_fake_login_flag_does_not_allow_fake_meta(tmp_path, monkeypatch):
     from rplat.config import Config, ConfigError, SlotChoice
+
     monkeypatch.setenv("RPLAT_ALLOW_FAKE_LOGIN", "1")
     cfg = Config(home=tmp_path, meta=SlotChoice("fake"), allow_fakes=False)
     with pytest.raises(ConfigError):
@@ -124,8 +128,20 @@ def test_a_routes_own_404_detail_and_headers_come_through(protected):
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD", "OPTIONS", "POST", "DELETE"])
-@pytest.mark.parametrize("path", ["/stations/abc", "/stations/abc/", "/stations%2fabc", "/stations/", "/stations", "//stations/abc",
-                                  "/health/", "/health%2f", "/nothing"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/stations/abc",
+        "/stations/abc/",
+        "/stations%2fabc",
+        "/stations/",
+        "/stations",
+        "//stations/abc",
+        "/health/",
+        "/health%2f",
+        "/nothing",
+    ],
+)
 def test_logged_out_callers_get_401_for_any_method_and_path(protected, method, path):
     c, _ = protected
     r = c.request(method, path, follow_redirects=False)
@@ -143,6 +159,7 @@ def test_head_on_health_works(client):
 @pytest.fixture
 def ws_app(parts, monkeypatch):
     from fastapi import WebSocket
+
     p, login = parts
     r = APIRouter(dependencies=[Depends(signed_in)])
 
@@ -168,6 +185,7 @@ def ws_app(parts, monkeypatch):
 @pytest.mark.parametrize("path", ["/live", "/late", "/nothing"])
 def test_websocket_without_login_is_closed_4401_before_accept(ws_app, path):
     from starlette.websockets import WebSocketDisconnect
+
     c, _ = ws_app
     with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect(path):
         pass
@@ -202,6 +220,7 @@ def test_login_slot_errors_fail_closed_as_401_and_are_logged(parts, caplog):
 
 def test_login_slot_errors_close_websockets_too(parts, monkeypatch):
     from starlette.websockets import WebSocketDisconnect
+
     c = TestClient(create_app(parts[0], BrokenLogin()))
     with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect("/x", headers={"Authorization": "Bearer t"}):
         pass

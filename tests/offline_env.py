@@ -1,4 +1,5 @@
 """One shared guard for every moto test: no inherited storage setting can point it at a real service."""
+
 import contextlib
 import os
 from unittest import mock

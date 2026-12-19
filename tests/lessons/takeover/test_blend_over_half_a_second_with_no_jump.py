@@ -1,5 +1,6 @@
 """Lesson (takeover): the follower blends into the person's control and back into the policy over 0.5 s, and no
 step at any handover is larger than System 0 allows (nothing is clamped)."""
+
 import numpy as np
 import pytest
 from takeover_kit import FOLLOWER_WP0, RATE, Hand, Holds, ScriptedOperator, rig, runs, ticks, worst_step
@@ -32,11 +33,19 @@ def person_on(r):
     r.device.read = read
 
 
-@pytest.mark.parametrize("device,drive,policy", [("sim_leader", True, "scripted"), ("hand", False, "scripted"),
-                                                 ("sim_leader", True, "far")])
+@pytest.mark.parametrize(
+    "device,drive,policy", [("sim_leader", True, "scripted"), ("hand", False, "scripted"), ("sim_leader", True, "far")]
+)
 def test_blends_last_half_a_second_and_no_step_is_over_the_limit(tmp_path, device, drive, policy):
-    r = rig(tmp_path, device=device, leader_drive=drive, operator=ScriptedOperator(1.0, 1.0), episode_s=6.0,
-            policy=Holds() if policy == "far" else None, leader_waypoints=(FOLLOWER_WP0,))
+    r = rig(
+        tmp_path,
+        device=device,
+        leader_drive=drive,
+        operator=ScriptedOperator(1.0, 1.0),
+        episode_s=6.0,
+        policy=Holds() if policy == "far" else None,
+        leader_waypoints=(FOLLOWER_WP0,),
+    )
     if isinstance(r.device, Hand):
         person_on(r)
     res = r.run()[0]

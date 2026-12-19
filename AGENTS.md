@@ -10,8 +10,8 @@ Internal robot deployment platform. Read `PLAN.md` first: it is the build plan a
 
 ## Running tests
 
-- Run `uv run pytest` (or `uv run pytest -n auto`). Local runs use at most 4 xdist workers, even with `-n auto` (`tests/worker_cap.py`); `-n 2` stays 2.
-- CI (`CI` env var set) keeps its own runner settings and is not capped.
+- Run `uv run pytest` (or `uv run pytest -n auto`). Local runs use at most 4 xdist workers, even with `-n auto` or `-n 8` (`tests/worker_cap.py`); `-n 2` stays 2.
+- CI (`GITHUB_ACTIONS` set) keeps its own runner settings and is not capped.
 - Plain `uv run pytest` runs in one process, as before.
 
 ## Agent skills

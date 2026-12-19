@@ -1,4 +1,5 @@
 """B11 unit: the splat file, the renderer, the fake trainer and the job's own command."""
+
 import hashlib
 import io
 import json
@@ -19,8 +20,13 @@ from rplat.twin.poses import solve
 def _splat(n=50, seed=0):
     rng = np.random.default_rng(seed)
     q = rng.normal(size=(n, 4))
-    return sp.Splat(rng.uniform(-0.3, 0.3, (n, 3)), rng.uniform(0.005, 0.03, (n, 3)), q / np.linalg.norm(q, axis=1)[:, None],
-                    rng.uniform(0.2, 0.95, n), rng.uniform(0, 1, (n, 3)))
+    return sp.Splat(
+        rng.uniform(-0.3, 0.3, (n, 3)),
+        rng.uniform(0.005, 0.03, (n, 3)),
+        q / np.linalg.norm(q, axis=1)[:, None],
+        rng.uniform(0.2, 0.95, n),
+        rng.uniform(0, 1, (n, 3)),
+    )
 
 
 def test_ply_round_trip_keeps_every_field():
@@ -43,14 +49,17 @@ def test_a_ply_with_higher_colour_terms_reads_its_base_colour():
     assert np.allclose(back.colors, s.colors, atol=1e-6)
 
 
-@pytest.mark.parametrize("mangle,match", [
-    (lambda d: d.replace(b"binary_little_endian", b"ascii"), "binary_little_endian"),
-    (lambda d: d.replace(b"property float rot_3", b"property float spin"), "unknown splat property"),
-    (lambda d: d.replace(b"property float rot_3\n", b""), "missing|bytes"),
-    (lambda d: d[:-4], "bytes"),
-    (lambda d: d.replace(b"property float x", b"property double x"), "float"),
-    (lambda d: b"plx" + d[3:], "not a PLY"),
-])
+@pytest.mark.parametrize(
+    "mangle,match",
+    [
+        (lambda d: d.replace(b"binary_little_endian", b"ascii"), "binary_little_endian"),
+        (lambda d: d.replace(b"property float rot_3", b"property float spin"), "unknown splat property"),
+        (lambda d: d.replace(b"property float rot_3\n", b""), "missing|bytes"),
+        (lambda d: d[:-4], "bytes"),
+        (lambda d: d.replace(b"property float x", b"property double x"), "float"),
+        (lambda d: b"plx" + d[3:], "not a PLY"),
+    ],
+)
 def test_a_malformed_ply_is_refused_by_name(mangle, match):
     with pytest.raises(sp.SplatError, match=match):
         sp.parse_ply(mangle(sp.ply_bytes(_splat(4))))
@@ -59,7 +68,7 @@ def test_a_malformed_ply_is_refused_by_name(mangle, match):
 def test_a_nan_in_a_ply_is_refused():
     data = bytearray(sp.ply_bytes(_splat(4)))
     end = data.find(b"end_header\n") + len(b"end_header\n")
-    data[end:end + 4] = np.array([np.nan], "<f4").tobytes()
+    data[end : end + 4] = np.array([np.nan], "<f4").tobytes()
     with pytest.raises(sp.SplatError, match="finite"):
         sp.parse_ply(bytes(data))
 
@@ -96,8 +105,13 @@ def test_moving_the_splat_and_the_camera_together_draws_the_same_picture():
 
 
 def test_one_gaussian_draws_its_colour_at_its_centre_and_fades():
-    s = sp.Splat(np.array([[0.0, 0.0, 0.0]]), np.full((1, 3), 0.02), np.array([[1.0, 0, 0, 0]]), np.array([0.9]),
-                 np.array([[1.0, 0.5, 0.0]]))
+    s = sp.Splat(
+        np.array([[0.0, 0.0, 0.0]]),
+        np.full((1, 3), 0.02),
+        np.array([[1.0, 0, 0, 0]]),
+        np.array([0.9]),
+        np.array([[1.0, 0.5, 0.0]]),
+    )
     from rplat.adapters.renderer.splat import rasterize
 
     img = rasterize(s, np.array([0.0, 0.0, 1.0]), np.eye(3), 60.0, 41, 41, (0.0, 0.0, 1.0))
@@ -118,9 +132,14 @@ def _input(sim_capture, tmp_path):
     cap = load_capture(sim_capture)
     sol = solve(cap, "fake")
     train = cap.of_role("guide")
-    data = sp.input_bytes([f.name for f in train], np.stack([f.image for f in train]),
-                          np.stack([sol.poses[f.name][0] for f in train]), np.stack([sol.poses[f.name][1] for f in train]),
-                          np.array([f.fovy_deg for f in train]), sol.points)
+    data = sp.input_bytes(
+        [f.name for f in train],
+        np.stack([f.image for f in train]),
+        np.stack([sol.poses[f.name][0] for f in train]),
+        np.stack([sol.poses[f.name][1] for f in train]),
+        np.array([f.fovy_deg for f in train]),
+        sol.points,
+    )
     p = tmp_path / "input.npz"
     p.write_bytes(data)
     return p, hashlib.sha256(data).hexdigest()
@@ -130,8 +149,9 @@ def _job(args, out, env_extra=None):
     import os
 
     env = {**os.environ, CHECKPOINT_ENV: str(out), **(env_extra or {})}
-    return subprocess.run([sys.executable, "-m", "rplat.twin.splat", "train", *args], env=env, capture_output=True,
-                          text=True, timeout=120)
+    return subprocess.run(
+        [sys.executable, "-m", "rplat.twin.splat", "train", *args], env=env, capture_output=True, text=True, timeout=120
+    )
 
 
 def test_the_job_trains_and_writes_whole_files(sim_capture, tmp_path):
@@ -168,8 +188,15 @@ def test_the_job_refuses_without_a_checkpoint_directory_or_with_an_unknown_train
 
 def test_a_job_input_with_bad_arrays_is_refused(tmp_path):
     buf = io.BytesIO()
-    np.savez(buf, names=np.array(["a"]), images=np.zeros((1, 8, 8, 3), np.uint8), centers=np.full((1, 3), np.nan),
-             rotations=np.eye(3)[None], fovy=np.array([50.0]), points=np.zeros((5, 3)))
+    np.savez(
+        buf,
+        names=np.array(["a"]),
+        images=np.zeros((1, 8, 8, 3), np.uint8),
+        centers=np.full((1, 3), np.nan),
+        rotations=np.eye(3)[None],
+        fovy=np.array([50.0]),
+        points=np.zeros((5, 3)),
+    )
     p = tmp_path / "in.npz"
     p.write_bytes(buf.getvalue())
     out = tmp_path / "ckpt"
@@ -193,8 +220,13 @@ def test_gaussians_in_front_but_all_off_image_draw_the_background():
     """Grok finding 3: none of them reaches the image, which crashed the compositor."""
     from rplat.adapters.renderer.splat import rasterize
 
-    s = sp.Splat(np.array([[0.0, 0.0, 0.0]]), np.full((1, 3), 0.001), np.array([[1.0, 0, 0, 0]]), np.array([0.9]),
-                 np.array([[1.0, 0.0, 0.0]]))
+    s = sp.Splat(
+        np.array([[0.0, 0.0, 0.0]]),
+        np.full((1, 3), 0.001),
+        np.array([[1.0, 0, 0, 0]]),
+        np.array([0.9]),
+        np.array([[1.0, 0.0, 0.0]]),
+    )
     # half width tan = tan(10 deg) * 16 / 12 = 0.235, the cull guard 1.3x that = 0.306: at 0.30 the Gaussian is in
     # front of the lens and kept by the cull, but its few pixels fall right of the image
     c = np.array([-0.30, 0.0, 1.0])

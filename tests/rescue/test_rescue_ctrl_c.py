@@ -2,6 +2,7 @@
 until the desk is closed and the session is sealed, indexed and labelled, then the run ends interrupted; a second
 one ends it at once and names what is not labelled. Real signals, so this module runs on its own (it names the
 loop's jitter step, which marks it ``timing`` for CI)."""
+
 import pytest
 
 from rplat.data.index import Index
@@ -19,8 +20,6 @@ WS = snap.LOCAL_WORKSPACE_ID
 
 def stored(home, session_id):
     return {e.id: e for e in Index(home / "index").episodes(session_id)}
-
-
 
 
 def sigint():
@@ -55,11 +54,19 @@ def short_run(home, name, **kw):
     p = Platform.ephemeral(home)
     reset_stations()
     try:
-        return esc.run_rescue_session(p, SimWiring(station=name, control_hz=50.0), workspace_id=WS,
-                                      queue=RescueQueue(p.meta, WS), ladder=Ladder(sim_availability(in_episode=False)),
-                                      rescuer=None, settings=TakeoverSettings(leader_drive=True),
-                                      sim_time=True, threaded=False, allow_fakes=True, **{"episodes": 1,
-                                                                                           "episode_s": 0.5, **kw})
+        return esc.run_rescue_session(
+            p,
+            SimWiring(station=name, control_hz=50.0),
+            workspace_id=WS,
+            queue=RescueQueue(p.meta, WS),
+            ladder=Ladder(sim_availability(in_episode=False)),
+            rescuer=None,
+            settings=TakeoverSettings(leader_drive=True),
+            sim_time=True,
+            threaded=False,
+            allow_fakes=True,
+            **{"episodes": 1, "episode_s": 0.5, **kw},
+        )
     finally:
         reset_stations()
 
@@ -68,15 +75,22 @@ def labelled(e):
     return e.failure_label is not None or e.outcome != "unknown" or "needs_review" in e.validity_flags
 
 
-FINALIZATION = [("rplat.rescue.escalation", "_Desk.close"), ("rplat.station.loop", "end_session"),
-                ("rplat.rescue.queue", "RescueQueue.open"), ("rplat.station.loop", "index_session"),
-                ("rplat.rescue.escalation", "_file_facts"), ("rplat.data.index", "Index.add_label"),
-                ("rplat.station.loop", "jitter"), ("rplat.rescue.takeover", "handover_report")]
+FINALIZATION = [
+    ("rplat.rescue.escalation", "_Desk.close"),
+    ("rplat.station.loop", "end_session"),
+    ("rplat.rescue.queue", "RescueQueue.open"),
+    ("rplat.station.loop", "index_session"),
+    ("rplat.rescue.escalation", "_file_facts"),
+    ("rplat.data.index", "Index.add_label"),
+    ("rplat.station.loop", "jitter"),
+    ("rplat.rescue.takeover", "handover_report"),
+]
 
 
 @pytest.mark.parametrize("where", FINALIZATION, ids=[w[1] for w in FINALIZATION])
 def test_a_first_ctrl_c_anywhere_in_finalization_waits_until_the_session_is_sealed_indexed_and_labelled(
-        tmp_path, monkeypatch, where):
+    tmp_path, monkeypatch, where
+):
     import importlib
 
     from rplat.station.loop import SessionInterrupted

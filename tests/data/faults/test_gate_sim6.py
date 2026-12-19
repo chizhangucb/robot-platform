@@ -1,5 +1,6 @@
 """The gate on a real sim6 recording: MuJoCo draws a still scene as identical frames, so holds and the gaps between
 episodes must not read as a frozen camera. A short session is recorded here (scripted policy through System 0)."""
+
 import io
 import sys
 from pathlib import Path
@@ -29,8 +30,15 @@ def record(path: Path, episodes: int = 2, *, freeze: str | None = None, freeze_a
     reset_stations()
     clock, robot, s0, policy = make_station()
     draw = slots.create("renderer", RENDERER)
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim", started_at_ns=clock())
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        started_at_ns=clock(),
+    )
     w = SessionWriter(path, meta, clock_ns=clock)
     w.add_arm(ARM, robot.joint_names, HZ)
     for c in CAMS:

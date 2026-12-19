@@ -1,4 +1,5 @@
 """Robot checks shared by the robot and simulator conformance tests."""
+
 import numpy as np
 from harness import assert_may_move
 

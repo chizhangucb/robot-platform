@@ -26,8 +26,14 @@ def test_each_pair_has_its_own_initial_condition(world):
 
 def test_three_contenders_alternate_for_every_two_and_can_be_compared(world):
     c = new_id("ck")
-    plan = P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                        initial_conditions=world.ics(6), checkpoint_ids=[world.a, world.b, c])
+    plan = P.build_plan(
+        workspace_id=world.ws,
+        task_id=world.task,
+        task_version=1,
+        station_id=world.station,
+        initial_conditions=world.ics(6),
+        checkpoint_ids=[world.a, world.b, c],
+    )
     orders = [[s.contender for s in specs] for _, specs in P.pairs_of(plan)]
     assert orders[0] == [world.a, world.b, c] and orders[1] == orders[0][::-1]
     for x, y in ((world.a, world.b), (world.a, c), (world.b, c), (c, world.a)):
@@ -40,10 +46,13 @@ def test_check_design_refuses_whatever_check_spec_would(world):
     c = new_id("ck")
     ok = [(0, a), (0, b), (0, c), (1, c), (1, b), (1, a), (2, a), (2, b), (2, c)]
     stuck = [(0, a), (0, b), (0, c), (1, a), (1, b), (1, c)]  # a before b in both pairs: the old rotation's fault
+
     def plan_of(rows):
         specs = [spec(world, i, pair, who) for i, (pair, who) in enumerate(rows)]
-        return TrialPlan(workspace_id=world.ws, task_id=world.task, task_version=1, checkpoint_ids=[a, b, c],
-                         trials=specs)
+        return TrialPlan(
+            workspace_id=world.ws, task_id=world.task, task_version=1, checkpoint_ids=[a, b, c], trials=specs
+        )
+
     P.check_design(plan_of(ok))
     assert P.check_spec(plan_of(ok), a, c) == 3
     with pytest.raises(ValueError, match="must alternate"):
@@ -70,8 +79,15 @@ def test_statistical_settings_are_checked_before_the_run(world):
 
 def test_planner_configs_and_checkpoints_mix(world):
     plc = new_id("plc")
-    plan = P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                        initial_conditions=world.ics(4), checkpoint_ids=[world.a], planner_config_ids=[plc])
+    plan = P.build_plan(
+        workspace_id=world.ws,
+        task_id=world.task,
+        task_version=1,
+        station_id=world.station,
+        initial_conditions=world.ics(4),
+        checkpoint_ids=[world.a],
+        planner_config_ids=[plc],
+    )
     kinds = {(s.checkpoint_id is not None, s.planner_config_id is not None) for s in plan.trials}
     assert kinds == {(True, False), (False, True)}
     assert P.check_spec(plan, world.a, plc) == 4
@@ -79,28 +95,49 @@ def test_planner_configs_and_checkpoints_mix(world):
 
 def test_build_refuses_a_plan_of_one(world):
     with pytest.raises(ValueError, match="two contenders"):
-        P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                     initial_conditions=world.ics(3), checkpoint_ids=[world.a])
+        P.build_plan(
+            workspace_id=world.ws,
+            task_id=world.task,
+            task_version=1,
+            station_id=world.station,
+            initial_conditions=world.ics(3),
+            checkpoint_ids=[world.a],
+        )
     with pytest.raises(ValueError, match="listed twice"):
-        P.build_plan(workspace_id=world.ws, task_id=world.task, task_version=1, station_id=world.station,
-                     initial_conditions=world.ics(3), checkpoint_ids=[world.a, world.a])
+        P.build_plan(
+            workspace_id=world.ws,
+            task_id=world.task,
+            task_version=1,
+            station_id=world.station,
+            initial_conditions=world.ics(3),
+            checkpoint_ids=[world.a, world.a],
+        )
 
 
 def hand_plan(world, specs):
-    return TrialPlan(workspace_id=world.ws, task_id=world.task, task_version=1,
-                     checkpoint_ids=[world.a, world.b], trials=specs)
+    return TrialPlan(
+        workspace_id=world.ws, task_id=world.task, task_version=1, checkpoint_ids=[world.a, world.b], trials=specs
+    )
 
 
 def spec(world, index, pair, who, ic=None, station=None):
-    return {"index": index, "pair": pair, "checkpoint_id": who, "station_id": station or world.station,
-            "initial_condition": ic or InitialCondition(seed=pair)}
+    return {
+        "index": index,
+        "pair": pair,
+        "checkpoint_id": who,
+        "station_id": station or world.station,
+        "initial_condition": ic or InitialCondition(seed=pair),
+    }
 
 
 def test_design_check_refuses_each_fault(world):
     a, b = world.a, world.b
     other = new_id("sta")
     cases = {
-        "does not share one initial condition": [spec(world, 0, 0, a), spec(world, 1, 0, b, ic=InitialCondition(seed=9))],
+        "does not share one initial condition": [
+            spec(world, 0, 0, a),
+            spec(world, 1, 0, b, ic=InitialCondition(seed=9)),
+        ],
         "more than one station": [spec(world, 0, 0, a), spec(world, 1, 0, b, station=other)],
         "exactly once": [spec(world, 0, 0, a), spec(world, 1, 0, a)],
         "back to back": [spec(world, 0, 0, a), spec(world, 1, 1, a), spec(world, 2, 0, b), spec(world, 3, 1, b)],

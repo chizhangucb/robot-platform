@@ -1,5 +1,6 @@
 """Signing in to the web app and the session cookie: the cookie is the same login token, checked the same way,
 and it counts only where another site cannot use it (no other site's form, no websocket, never over a header)."""
+
 from __future__ import annotations
 
 import re
@@ -35,16 +36,24 @@ def test_a_wrong_code_signs_nobody_in(site):
     c = site.client()
     r = c.post("/web/login", data={"email": "eng@example.com"}, headers={**HTML, "origin": ORIGIN})
     ch = re.search(r'name="challenge" value="([^"]+)"', r.text).group(1)
-    r = c.post("/web/login/code", data={"challenge": ch, "code": "wrong", "email": "eng@example.com"},
-               headers={**HTML, "origin": ORIGIN}, follow_redirects=False)
+    r = c.post(
+        "/web/login/code",
+        data={"challenge": ch, "code": "wrong", "email": "eng@example.com"},
+        headers={**HTML, "origin": ORIGIN},
+        follow_redirects=False,
+    )
     assert r.status_code == 401 and "set-cookie" not in r.headers
     assert c.get(PAGE, headers=HTML).status_code == 401
 
 
 def test_a_sign_in_form_posted_from_another_site_is_refused(site):
     c = site.client()
-    for headers in ({"origin": "https://evil.example"}, {}, {"sec-fetch-site": "cross-site"},
-                    {"origin": "https://testserver"}):  # same host, other scheme: another origin
+    for headers in (
+        {"origin": "https://evil.example"},
+        {},
+        {"sec-fetch-site": "cross-site"},
+        {"origin": "https://testserver"},
+    ):  # same host, other scheme: another origin
         r = c.post("/web/login", data={"email": "eng@example.com"}, headers={**HTML, **headers})
         assert r.status_code == 403, headers
     before = dict(site.login.outbox)
@@ -112,8 +121,10 @@ def test_a_websocket_never_signs_in_with_the_cookie(site):
 
     c = TestClient(app, base_url=ORIGIN)
     sign_in(c, site.login, "eng@example.com")
-    with pytest.raises(WebSocketDisconnect) as e, c.websocket_connect(f"/workspaces/{WS}/ws-probe",
-                                                                       headers={"origin": ORIGIN}):
+    with (
+        pytest.raises(WebSocketDisconnect) as e,
+        c.websocket_connect(f"/workspaces/{WS}/ws-probe", headers={"origin": ORIGIN}),
+    ):
         pass
     assert e.value.code == 4401
 

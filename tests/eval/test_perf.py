@@ -1,4 +1,5 @@
 """Perf: stats for 10,000 trials. Fails above 1 s."""
+
 import time
 
 from rplat.eval.compare import compare

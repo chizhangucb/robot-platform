@@ -1,4 +1,5 @@
 """The storage cap: refuse past it before upload, fail closed, reconcile drift, hold under concurrency."""
+
 import gc
 import logging
 import os
@@ -166,7 +167,11 @@ def test_status_lists_largest_prefixes(tmp_path):
     q.put("big/2", b"x" * 100)
     q.put("rootfile", b"x" * 50)
     s = q.status()
-    assert [(p["prefix"], p["bytes"]) for p in s["largest_prefixes"]] == [("big/", 600), ("rootfile" and "(root)", 50), ("small/", 5)]
+    assert [(p["prefix"], p["bytes"]) for p in s["largest_prefixes"]] == [
+        ("big/", 600),
+        ("rootfile" and "(root)", 50),
+        ("small/", 5),
+    ]
     assert s["percent"] == round(100 * 655 / 10**6, 2)
 
 
@@ -229,7 +234,12 @@ def test_config_cap(tmp_path, monkeypatch):
     assert (c.cap_bytes, c.warn_fraction) == (5000, 0.5)
     monkeypatch.setenv("RPLAT_QUOTA_BYTES", "777")
     assert Config.load(f).cap_bytes == 777
-    for bad in ("quota: {cap_bytes: 0}", "quota: {cap_bytes: '8GB'}", "quota: {off: true}", "quota: {warn_fraction: 2}"):
+    for bad in (
+        "quota: {cap_bytes: 0}",
+        "quota: {cap_bytes: '8GB'}",
+        "quota: {off: true}",
+        "quota: {warn_fraction: 2}",
+    ):
         f.write_text(bad)
         monkeypatch.delenv("RPLAT_QUOTA_BYTES", raising=False)
         with pytest.raises(ConfigError):
@@ -237,8 +247,12 @@ def test_config_cap(tmp_path, monkeypatch):
 
 
 def test_lifecycle_rules_round_trip(s3):
-    s3.s3.put_bucket_lifecycle_configuration(Bucket="rplat-test-bucket", LifecycleConfiguration={"Rules": [
-        {"ID": "other", "Status": "Enabled", "Filter": {"Prefix": "old/"}, "Expiration": {"Days": 30}}]})
+    s3.s3.put_bucket_lifecycle_configuration(
+        Bucket="rplat-test-bucket",
+        LifecycleConfiguration={
+            "Rules": [{"ID": "other", "Status": "Enabled", "Filter": {"Prefix": "old/"}, "Expiration": {"Days": 30}}]
+        },
+    )
     rules = {r["ID"]: r for r in s3.apply_lifecycle()}
     assert set(rules) == {"other", "rplat-expire-tmp", "rplat-expire-conformance-test"}
     assert rules["rplat-expire-tmp"]["Expiration"]["Days"] == EXPIRE_DAYS == 1
@@ -505,8 +519,10 @@ def test_crash_between_reserve_and_upload_is_fixed_by_reconcile(tmp_path):
     db = str(tmp_path / "m.sqlite")
     inner = LocalBlobStore(str(tmp_path / "blobs"))
     q = wrap(inner, SQLiteStore(db), cap=100)
-    code = ("import os,sys;from rplat.adapters.meta.sqlite import SQLiteStore;"
-            "SQLiteStore(sys.argv[1]).usage_ledger(sys.argv[2]).reserve('crashed',90,100);os._exit(9)")
+    code = (
+        "import os,sys;from rplat.adapters.meta.sqlite import SQLiteStore;"
+        "SQLiteStore(sys.argv[1]).usage_ledger(sys.argv[2]).reserve('crashed',90,100);os._exit(9)"
+    )
     assert subprocess.run([sys.executable, "-c", code, db, inner.store_id()]).returncode == 9
     with pytest.raises(QuotaExceeded):
         q.put("new", b"x" * 20)  # the leaked reservation blocks writes (the safe side) ...

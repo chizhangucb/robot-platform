@@ -1,5 +1,6 @@
 """`rplat rollout` end to end: who acts is the signed-in member or the local owner, never a typed id; real regression
 checks through run_sim_session on fleet stations; exit codes say done, held, rolled back or refused."""
+
 from __future__ import annotations
 
 import json
@@ -24,8 +25,9 @@ def cli(*args):
 
 
 def rule(home, pairs=1, episode_s=1.0):
-    (home / "improve.yaml").write_text(f"regression: {{metric: success_rate, max_drop: 0.1, pairs: {pairs}, "
-                                       f"episode_s: {episode_s}}}\n")
+    (home / "improve.yaml").write_text(
+        f"regression: {{metric: success_rate, max_drop: 0.1, pairs: {pairs}, episode_s: {episode_s}}}\n"
+    )
 
 
 def runs(p, name):
@@ -43,8 +45,10 @@ def test_the_local_owner_rolls_a_checkpoint_out_with_real_checks(fleet, home, mo
     d = json.loads(r.stdout)
     assert d["status"] == "done" and d["timing"]["seconds"] > 0 and len(d["timing"]["load_before"]) == 3
     checked = [s for stage in d["stages"] for s in stage]
-    assert [(s["station"], s["state"], s["runs"]) for s in checked] == [("t-01", "passed", f.good2),
-                                                                         ("t-02", "passed", f.good2)]
+    assert [(s["station"], s["state"], s["runs"]) for s in checked] == [
+        ("t-01", "passed", f.good2),
+        ("t-02", "passed", f.good2),
+    ]
     for s in checked:  # a real comparison: trials that ran on the station, through System 0
         c = p.meta.get(Event, s["check_event_id"])
         assert c.data["comparison_id"] == s["comparison_id"] and c.data["pairs"] == 1

@@ -1,5 +1,6 @@
 """System 0 untouched: a real (small) run on sim6, through the platform's own runner, sends every arm command
 through System 0, and the Experimenter's modules build no robot and no write boundary of their own."""
+
 from __future__ import annotations
 
 import ast
@@ -20,8 +21,15 @@ def test_a_real_run_sends_every_arm_command_through_system0(tmp_path, monkeypatc
 
     monkeypatch.setenv("RPLAT_HOME", str(tmp_path / "home"))
     platform, member, ws = _setup(tmp_path / "home")
-    start_station(platform, member_id=member, workspace_id=ws, recipe=starter_recipe(), episodes=2, episode_s=2.0,
-                  allow_fakes=True)
+    start_station(
+        platform,
+        member_id=member,
+        workspace_id=ws,
+        recipe=starter_recipe(),
+        episodes=2,
+        episode_s=2.0,
+        allow_fakes=True,
+    )
     seen = {"sessions": 0, "starts": 0, "commands": 0}
     real_session, real_start, real_command = loop.run_sim_session, System0.start, System0.command
 
@@ -40,9 +48,16 @@ def test_a_real_run_sends_every_arm_command_through_system0(tmp_path, monkeypatc
     monkeypatch.setattr(loop, "run_sim_session", session)
     monkeypatch.setattr(System0, "start", start)
     monkeypatch.setattr(System0, "command", command)
-    rep = X.start(platform, X.ExperimentSettings(budget=1, space={"steps": [50], "lr": [0.003]},
-                                                 selection_episodes=1, pairs=1, episode_s=2.0),
-                  member_id=member, workspace_id=WS, allow_fakes=True, agent=X.FakeExperimenterModel())
+    rep = X.start(
+        platform,
+        X.ExperimentSettings(
+            budget=1, space={"steps": [50], "lr": [0.003]}, selection_episodes=1, pairs=1, episode_s=2.0
+        ),
+        member_id=member,
+        workspace_id=WS,
+        allow_fakes=True,
+        agent=X.FakeExperimenterModel(),
+    )
     # one baseline episode and one per round: every one a session through the station's checked path
     assert seen["sessions"] == 1 + 2
     assert seen["starts"] == seen["sessions"] and seen["commands"] > 0

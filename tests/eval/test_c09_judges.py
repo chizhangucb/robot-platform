@@ -1,4 +1,5 @@
 """C09 judges: human label, value model and VLM. Each says unknown, naming why, rather than guess."""
+
 from __future__ import annotations
 
 import json
@@ -22,15 +23,18 @@ def ev(facts=None, images=None):
 # ---------------------------------------------------------------- human
 
 
-@pytest.mark.parametrize("facts,want", [
-    ({"human_label": "success", "labeler": "mem_1"}, "success"),
-    ({"human_label": "failure", "labeler": "mem_1"}, "failure"),
-    ({"human_label": "success", "labeler": "  "}, "unknown"),
-    ({"human_label": "success", "labeler": None}, "unknown"),
-    ({"human_label": "Success", "labeler": "mem_1"}, "unknown"),
-    ({"human_label": True, "labeler": "mem_1"}, "unknown"),
-    ({"labeler": "mem_1"}, "unknown"),
-])
+@pytest.mark.parametrize(
+    "facts,want",
+    [
+        ({"human_label": "success", "labeler": "mem_1"}, "success"),
+        ({"human_label": "failure", "labeler": "mem_1"}, "failure"),
+        ({"human_label": "success", "labeler": "  "}, "unknown"),
+        ({"human_label": "success", "labeler": None}, "unknown"),
+        ({"human_label": "Success", "labeler": "mem_1"}, "unknown"),
+        ({"human_label": True, "labeler": "mem_1"}, "unknown"),
+        ({"labeler": "mem_1"}, "unknown"),
+    ],
+)
 def test_human_judge_takes_only_a_named_persons_success_or_failure(facts, want):
     v = slots.create("judge", "human").judge(ev(facts))
     assert v.outcome == want and v.reason
@@ -51,14 +55,17 @@ def test_value_judge_scores_the_end_state():
     assert fell.outcome == "failure"
 
 
-@pytest.mark.parametrize("bad", [
-    {"tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
-    {"ball_pos": [0.14, 0.16, float("nan")], "tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
-    {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": -1.0, "settled_s": 0.5},
-    {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": True, "settled_s": 0.5},
-    {"ball_pos": "0.14,0.16", "tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
-    {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": 0.0},
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
+        {"ball_pos": [0.14, 0.16, float("nan")], "tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
+        {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": -1.0, "settled_s": 0.5},
+        {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": True, "settled_s": 0.5},
+        {"ball_pos": "0.14,0.16", "tray_pos": TRAY, "ball_speed": 0.0, "settled_s": 0.5},
+        {"ball_pos": [0.14, 0.16, 0.024], "tray_pos": TRAY, "ball_speed": 0.0},
+    ],
+)
 def test_value_judge_with_a_missing_or_bad_feature_is_unknown(bad):
     v = ValueJudge().judge(ev(bad))
     assert v.outcome == "unknown" and "needs" in v.reason
@@ -70,15 +77,18 @@ def test_value_judge_abstains_near_one_half():
     assert v.outcome == "unknown" and "too close to call" in v.reason
 
 
-@pytest.mark.parametrize("kw", [
-    {"weights": {"dist_xy": 1.0}},
-    {"weights": {"dist_xy": 1.0, "speed": 1.0, "settled": 1.0, "fell": 1.0, "colour": 1.0}},
-    {"weights": {"dist_xy": float("inf"), "speed": 1.0, "settled": 1.0, "fell": 1.0}},
-    {"bias": float("nan")},
-    {"bias": "2"},
-    {"abstain": 0.5},
-    {"abstain": -0.1},
-])
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"weights": {"dist_xy": 1.0}},
+        {"weights": {"dist_xy": 1.0, "speed": 1.0, "settled": 1.0, "fell": 1.0, "colour": 1.0}},
+        {"weights": {"dist_xy": float("inf"), "speed": 1.0, "settled": 1.0, "fell": 1.0}},
+        {"bias": float("nan")},
+        {"bias": "2"},
+        {"abstain": 0.5},
+        {"abstain": -0.1},
+    ],
+)
 def test_value_judge_refuses_a_bad_model(kw):
     with pytest.raises(ValueError):
         ValueJudge(**kw)
@@ -143,21 +153,24 @@ def test_the_key_can_only_go_to_openrouter():
         V.VLMJudge(endpoint="https://elsewhere.example/v1")
 
 
-@pytest.mark.parametrize("reply,want", [
-    ('{"outcome": "success", "confidence": 0.8, "reason": "ball in tray"}', "success"),
-    ('```json\n{"outcome": "failure", "confidence": 0.7, "reason": "ball on table"}\n```', "failure"),
-    ('{"outcome": "unknown", "confidence": 0.2, "reason": "tray hidden"}', "unknown"),
-    ('{"outcome": "yes", "confidence": 0.8, "reason": "x"}', "unknown"),
-    ('{"outcome": "success", "confidence": 1.5, "reason": "x"}', "unknown"),
-    ('{"outcome": "success", "confidence": "high", "reason": "x"}', "unknown"),
-    ('{"outcome": "success", "confidence": true, "reason": "x"}', "unknown"),
-    ('{"outcome": "success", "confidence": NaN, "reason": "x"}', "unknown"),
-    ('{"outcome": "success", "confidence": 0.9, "reason": ""}', "unknown"),
-    ('["success"]', "unknown"),
-    ("The ball is in the tray, success.", "unknown"),
-    ("", "unknown"),
-    (None, "unknown"),
-])
+@pytest.mark.parametrize(
+    "reply,want",
+    [
+        ('{"outcome": "success", "confidence": 0.8, "reason": "ball in tray"}', "success"),
+        ('```json\n{"outcome": "failure", "confidence": 0.7, "reason": "ball on table"}\n```', "failure"),
+        ('{"outcome": "unknown", "confidence": 0.2, "reason": "tray hidden"}', "unknown"),
+        ('{"outcome": "yes", "confidence": 0.8, "reason": "x"}', "unknown"),
+        ('{"outcome": "success", "confidence": 1.5, "reason": "x"}', "unknown"),
+        ('{"outcome": "success", "confidence": "high", "reason": "x"}', "unknown"),
+        ('{"outcome": "success", "confidence": true, "reason": "x"}', "unknown"),
+        ('{"outcome": "success", "confidence": NaN, "reason": "x"}', "unknown"),
+        ('{"outcome": "success", "confidence": 0.9, "reason": ""}', "unknown"),
+        ('["success"]', "unknown"),
+        ("The ball is in the tray, success.", "unknown"),
+        ("", "unknown"),
+        (None, "unknown"),
+    ],
+)
 def test_vlm_reply_parsing_takes_only_one_well_formed_answer(reply, want):
     v = V.parse_reply(reply)
     assert v.outcome == want and v.reason
@@ -194,10 +207,10 @@ def test_png_round_trips_the_pixels():
     img = (np.arange(4 * 3 * 3) % 256).astype(np.uint8).reshape(4, 3, 3)
     data = V.png(img)
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
-    idat = data[data.index(b"IDAT") + 4:data.index(b"IEND") - 8]
+    idat = data[data.index(b"IDAT") + 4 : data.index(b"IEND") - 8]
     rows = zlib.decompress(idat)
     assert len(rows) == 4 * (1 + 3 * 3)
-    assert b"".join(rows[r * 10 + 1:(r + 1) * 10] for r in range(4)) == img.tobytes()
+    assert b"".join(rows[r * 10 + 1 : (r + 1) * 10] for r in range(4)) == img.tobytes()
     assert V._png_mean(data) == pytest.approx(float(img.mean()))
 
 

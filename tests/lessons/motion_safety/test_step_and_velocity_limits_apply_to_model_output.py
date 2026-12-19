@@ -1,4 +1,5 @@
 """Lesson: step and velocity limits apply to model output, not just scripts (Aftershock dropped this)."""
+
 import numpy as np
 
 from rplat import slots
@@ -23,8 +24,10 @@ def test_policy_chunks_go_through_the_same_limits(system0, robot):
     s0 = system0(max_step=0.01)
     s0.start()
     q = np.asarray(robot.observe().joints, dtype=float)
-    inp = PolicyInput(observations={"follower/joint_states": q, "cam_top": np.zeros((48, 64, 3), np.uint8),
-                                    "instruction": "go"}, instruction="go")
+    inp = PolicyInput(
+        observations={"follower/joint_states": q, "cam_top": np.zeros((48, 64, 3), np.uint8), "instruction": "go"},
+        instruction="go",
+    )
     chunk = policy.infer(inp)
     rows = np.asarray(chunk.data).reshape(chunk.horizon, len(chunk.names))
     prev = q

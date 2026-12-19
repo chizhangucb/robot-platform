@@ -1,4 +1,5 @@
 """Assets match their pinned hashes; a changed, unpinned or missing asset is refused."""
+
 import json
 import shutil
 

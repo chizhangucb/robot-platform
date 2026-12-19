@@ -3,6 +3,7 @@
 At the rescue console the person's hands are on the leader arm: claiming, taking over and handing back are one tap
 each, with nothing to type and nothing to pick, and the label is asked for only by the resolve form, which never
 needs the arm and stays open after the arm is back with the policy."""
+
 from __future__ import annotations
 
 import sys
@@ -32,9 +33,19 @@ def site_with_sim6(tmp_path):
         ensure_local_owner(plat.meta)
     reset_stations()
     try:  # one short sim-time run enrolls sim6, as `rplat rescue run` does
-        run_rescue_session(plat, SimWiring(station="sim6"), workspace_id=WS, queue=RescueQueue(plat.meta, WS),
-                           ladder=Ladder(sim_availability(in_episode=False)), rescuer=None,
-                           settings=TakeoverSettings(leader_drive=True), episodes=1, episode_s=1.0, sim_time=True, allow_fakes=True)
+        run_rescue_session(
+            plat,
+            SimWiring(station="sim6"),
+            workspace_id=WS,
+            queue=RescueQueue(plat.meta, WS),
+            ladder=Ladder(sim_availability(in_episode=False)),
+            rescuer=None,
+            settings=TakeoverSettings(leader_drive=True),
+            episodes=1,
+            episode_s=1.0,
+            sim_time=True,
+            allow_fakes=True,
+        )
     finally:
         reset_stations()
     return build_site(home)
@@ -71,8 +82,9 @@ def test_take_and_hand_back_are_one_tap_each_and_the_label_comes_after(tmp_path)
     def tap(step: str) -> str:
         page = c.get(screen, headers=HTML).text
         assert fields(page, act + step) == {"request_id": ["hidden"]}, step  # nothing to type, nothing to pick
-        r = c.post(act + step, data={"request_id": e.request_id}, headers={**HTML, "origin": ORIGIN},
-                   follow_redirects=False)
+        r = c.post(
+            act + step, data={"request_id": e.request_id}, headers={**HTML, "origin": ORIGIN}, follow_redirects=False
+        )
         assert r.status_code == 303, (step, r.text)
         return c.get(r.headers["location"], headers=HTML).text
 
@@ -86,7 +98,11 @@ def test_take_and_hand_back_are_one_tap_each_and_the_label_comes_after(tmp_path)
     assert "The policy drives" in page and ("POST", act + "resolve") in Page(page).forms
     labels = fields(page, act + "resolve")
     assert labels["request_id"] == ["hidden"] and set(labels["label"]) == {"radio"}  # pick one, no typing needed
-    r = c.post(act + "resolve", data={"request_id": e.request_id, "label": "stuck"},
-               headers={**HTML, "origin": ORIGIN}, follow_redirects=False)
+    r = c.post(
+        act + "resolve",
+        data={"request_id": e.request_id, "label": "stuck"},
+        headers={**HTML, "origin": ORIGIN},
+        follow_redirects=False,
+    )
     assert r.status_code == 303
     assert q.look(sid).history[0]["how"] == "stuck"

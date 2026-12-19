@@ -1,6 +1,7 @@
 """The six-step escalation ladder: repeated failures climb it one rung at a time, unavailable rungs are skipped with
 their reason, the top rung holds and says so, a success or a resolved rescue resets it, and an availability map that
 does not state every rung plainly is refused."""
+
 import threading
 
 import pytest
@@ -55,18 +56,23 @@ def test_a_success_or_a_resolved_rescue_resets_the_station_and_stations_are_sepa
     assert lad.level(STA) == 2 and lad.level("sta_0000000000000002") == 1
     lad.reset(STA, "episode succeeded")
     assert lad.level(STA) == 0 and lad.climb(STA, "f").rung == "retry"
-    assert lad.log[-1]["climb"]["rung"] == "retry" and {"reset": {"station_id": STA, "why": "episode succeeded"}} \
-        in lad.log
+    assert (
+        lad.log[-1]["climb"]["rung"] == "retry"
+        and {"reset": {"station_id": STA, "why": "episode succeeded"}} in lad.log
+    )
 
 
-@pytest.mark.parametrize("bad", [
-    {r: True for r in RUNGS[:-1]},  # line_stop not stated
-    {**ALL, "line_stop": False},  # False is not a reason
-    {**ALL, "replan": ""},  # a blank reason
-    {**ALL, "replan": 1},  # truthy is not True
-    {**ALL, "teleport": True},  # not a rung
-    [("retry", True)],
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {r: True for r in RUNGS[:-1]},  # line_stop not stated
+        {**ALL, "line_stop": False},  # False is not a reason
+        {**ALL, "replan": ""},  # a blank reason
+        {**ALL, "replan": 1},  # truthy is not True
+        {**ALL, "teleport": True},  # not a rung
+        [("retry", True)],
+    ],
+)
 def test_an_availability_that_does_not_state_every_rung_plainly_is_refused(bad):
     with pytest.raises(LadderError):
         Ladder(bad)
@@ -99,8 +105,17 @@ def test_climbs_from_many_threads_lose_none():
 def desk_with(queue, holds, **kw):
     from rplat.rescue.escalation import ScriptedRescuer, _Desk
 
-    d = _Desk(queue=queue, ladder=Ladder(sim_availability(in_episode=False)), station_id=STA, station="a",
-              session_id="ses_0000000000000001", rescuer=ScriptedRescuer(), hold=holds.append, inline=True, **kw)
+    d = _Desk(
+        queue=queue,
+        ladder=Ladder(sim_availability(in_episode=False)),
+        station_id=STA,
+        station="a",
+        session_id="ses_0000000000000001",
+        rescuer=ScriptedRescuer(),
+        hold=holds.append,
+        inline=True,
+        **kw,
+    )
     d.start(lambda type_, data, ep: True)
     return d
 

@@ -59,8 +59,12 @@ def cpu_model() -> str:
         pass
     if sys.platform == "darwin":
         try:
-            return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
-                                  timeout=5).stdout.strip() or "unknown"
+            return (
+                subprocess.run(
+                    ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5
+                ).stdout.strip()
+                or "unknown"
+            )
         except (OSError, subprocess.SubprocessError):
             pass
     return platform.processor() or "unknown"
@@ -180,9 +184,11 @@ def runner_line(cal: dict[str, Any]) -> str:
             v = v.get(k) if isinstance(v, dict) else None
         return "?" if v is None else v
 
-    return (f"runner {get('class')}: {get('cpu_model')}, {get('cpus')} cpus, py {get('py_ms')} ms, tick p50 "
-            f"{get('tick_ms', 'p50')} p90 {get('tick_ms', 'p90')} ms of a {PERIOD_MS:g} ms period, wake p99 "
-            f"{get('wake_ms', 'p99')} max {get('wake_ms', 'max')} ms ({get('source')})")
+    return (
+        f"runner {get('class')}: {get('cpu_model')}, {get('cpus')} cpus, py {get('py_ms')} ms, tick p50 "
+        f"{get('tick_ms', 'p50')} p90 {get('tick_ms', 'p90')} ms of a {PERIOD_MS:g} ms period, wake p99 "
+        f"{get('wake_ms', 'p99')} max {get('wake_ms', 'max')} ms ({get('source')})"
+    )
 
 
 def slack() -> float:
@@ -205,10 +211,12 @@ def check_lateness(what: str, p99_ms: float, limit_ms: float, detail: Any = None
     if ok:
         return
     if cal["class"] == "slow":
-        why = (f"this runner is below the calibrated floor: drawing sim6's cameras takes {cal['tick_ms']['p50']} ms "
-               f"of the {PERIOD_MS:g} ms period (slow at {SLOW_TICK_MS:g} ms or more). The camera worker draws them "
-               "off the loop's thread (CHI-1155), so the loop should hold its limit even here: a 2 vCPU runner this "
-               "slow leaves the loop and the worker one CPU each. On CI the fresh-runner retry reruns this test once")
+        why = (
+            f"this runner is below the calibrated floor: drawing sim6's cameras takes {cal['tick_ms']['p50']} ms "
+            f"of the {PERIOD_MS:g} ms period (slow at {SLOW_TICK_MS:g} ms or more). The camera worker draws them "
+            "off the loop's thread (CHI-1155), so the loop should hold its limit even here: a 2 vCPU runner this "
+            "slow leaves the loop and the worker one CPU each. On CI the fresh-runner retry reruns this test once"
+        )
     elif cal["class"] == "normal":
         why = "this runner calibrated normal, so the lateness is the loop's, not the runner's"
     else:

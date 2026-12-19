@@ -2,6 +2,7 @@
 within its time bound, queued, claimed and rescued by the scripted takeover (``rplat.rescue.takeover``, unchanged),
 and its takeover frames are the ones marked for training; the clean stations raise nothing. With nobody coming the
 station stays in the queue and ``rplat rescue queue`` lists it."""
+
 import json
 
 import pytest
@@ -28,12 +29,22 @@ SETTLE_S = 0.5  # rows already planned run out and the arm settles once the seed
 
 def run(platform, queue, ladder, name, *, stuck=None, rescuer=True, episodes=1, episode_s=9.0):
     reset_stations()
-    return run_rescue_session(platform, SimWiring(station=name, control_hz=50.0), workspace_id=WS, queue=queue,
-                              ladder=ladder, rescuer=ScriptedRescuer(claim_after_s=0.5, correct_s=1.0) if rescuer
-                              else None, settings=TakeoverSettings(leader_drive=True), stuck_after_s=stuck,
-                              episodes=episodes, episode_s=episode_s,
-                              leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)], sim_time=True, threaded=False,
-                              allow_fakes=True)
+    return run_rescue_session(
+        platform,
+        SimWiring(station=name, control_hz=50.0),
+        workspace_id=WS,
+        queue=queue,
+        ladder=ladder,
+        rescuer=ScriptedRescuer(claim_after_s=0.5, correct_s=1.0) if rescuer else None,
+        settings=TakeoverSettings(leader_drive=True),
+        stuck_after_s=stuck,
+        episodes=episodes,
+        episode_s=episode_s,
+        leader_waypoints=[(*SCRIPTED_WAYPOINTS[0][:5], 0.02)],
+        sim_time=True,
+        threaded=False,
+        allow_fakes=True,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -41,8 +52,9 @@ def three(tmp_path_factory):
     home = tmp_path_factory.mktemp("rescue") / "home"
     p = Platform.ephemeral(home)
     q, lad = RescueQueue(p.meta, WS), Ladder(sim_availability(in_episode=False))
-    out = {name: run(p, q, lad, name, stuck=2.0 if name == "sim6-b" else None)
-           for name in ("sim6-a", "sim6-b", "sim6-c")}
+    out = {
+        name: run(p, q, lad, name, stuck=2.0 if name == "sim6-b" else None) for name in ("sim6-a", "sim6-b", "sim6-c")
+    }
     reset_stations()
     return home, q, out
 
@@ -60,17 +72,38 @@ def test_it_is_queued_claimed_rescued_by_takeover_and_resolved_in_that_order(thr
     _, q, out = three
     r = out["sim6-b"]
     assert r.session.stopped is None and r.problems == [] and r.session.file_state == FILE_INDEXED
-    assert [e["type"] for e in r.desk] == ["monitor_alert", "escalation", "rescue_queued", "rescue_claimed",
-                                           "rescue_resolved"]
+    assert [e["type"] for e in r.desk] == [
+        "monitor_alert",
+        "escalation",
+        "rescue_queued",
+        "rescue_claimed",
+        "rescue_resolved",
+    ]
     (step, *_) = r.steps
-    assert step["rung"] == "operator_rescue" and [s for s, _ in step["skipped"]] == ["retry", "switch_skill",
-                                                                                     "replan", "safe_stop"]
-    assert [t["to"] for t in r.transitions][:9] == ["sync", "cued", "blend_in", "takeover_start", "correcting",
-                                                    "handback", "wait_policy", "policy_reset", "blend_out"]
+    assert step["rung"] == "operator_rescue" and [s for s, _ in step["skipped"]] == [
+        "retry",
+        "switch_skill",
+        "replan",
+        "safe_stop",
+    ]
+    assert [t["to"] for t in r.transitions][:9] == [
+        "sync",
+        "cued",
+        "blend_in",
+        "takeover_start",
+        "correcting",
+        "handback",
+        "wait_policy",
+        "policy_reset",
+        "blend_out",
+    ]
     assert r.transitions[-1]["to"] == "autonomous"
     # the same story is in the session file, in order
-    types = [e["type"] for e in SessionReader(r.session.path).events()
-             if e["type"] in ("monitor_alert", "rescue_queued", "rescue_claimed", "rescue_resolved")]
+    types = [
+        e["type"]
+        for e in SessionReader(r.session.path).events()
+        if e["type"] in ("monitor_alert", "rescue_queued", "rescue_claimed", "rescue_resolved")
+    ]
     assert types == ["monitor_alert", "rescue_queued", "rescue_claimed", "rescue_resolved"]
     assert q.open() == [] and r.waiting is None
     (h,) = [h for h in q.history() if h["station"] == "sim6-b"]
@@ -109,8 +142,9 @@ def test_with_nobody_coming_the_station_waits_and_the_cli_lists_it(tmp_path, mon
     monkeypatch.setenv("RPLAT_ALLOW_FAKES", "1")
     p = Platform.ephemeral(home)
     q = RescueQueue(p.meta, WS)
-    r = run(p, q, Ladder(sim_availability(in_episode=False)), "sim6-x", stuck=1.0, rescuer=False, episodes=2,
-            episode_s=5.0)
+    r = run(
+        p, q, Ladder(sim_availability(in_episode=False)), "sim6-x", stuck=1.0, rescuer=False, episodes=2, episode_s=5.0
+    )
     reset_stations()
     assert len(r.session.episodes) == 1  # the station waits for a person: no second episode
     assert r.session.stopped.startswith("station waits for a person: operator_rescue")
@@ -165,8 +199,9 @@ def test_an_episode_a_stop_or_ctrl_c_ended_mid_rescue_still_gets_every_label(tmp
     home = tmp_path / "home"
     p = Platform.ephemeral(home)
     q = RescueQueue(p.meta, WS)
-    fired = mid_correcting(monkeypatch, ctrl_c if how == "ctrl_c" else
-                           lambda op: op.desk.hold("a person pressed stop mid-rescue"))
+    fired = mid_correcting(
+        monkeypatch, ctrl_c if how == "ctrl_c" else lambda op: op.desk.hold("a person pressed stop mid-rescue")
+    )
     if how == "ctrl_c":
         with pytest.raises(SessionInterrupted) as e:
             run(p, q, Ladder(sim_availability(in_episode=False)), "sim6-k", stuck=2.0)

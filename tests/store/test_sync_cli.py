@@ -1,4 +1,5 @@
 """`rplat agent sync`, `status` and `verify` through the command line, in process."""
+
 import json
 
 import pytest
@@ -29,16 +30,27 @@ def agent(*args):
 
 def server_yaml(tmp_path, folder="srv"):
     p = tmp_path / f"{folder}.yaml"
-    p.write_text(f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/{folder}/meta.db}}}}\n"
-                 f"blob: {{adapter: local, config: {{root: {tmp_path}/{folder}/blobs}}}}\n"
-                 "quota: {cap_bytes: 100000000}\n")
+    p.write_text(
+        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/{folder}/meta.db}}}}\n"
+        f"blob: {{adapter: local, config: {{root: {tmp_path}/{folder}/blobs}}}}\n"
+        "quota: {cap_bytes: 100000000}\n"
+    )
     return p
 
 
 def session():
     p = Platform(Config.load())
-    return run_sim_session(p, SimWiring(control_hz=50.0), episodes=1, episode_s=0.5, sim_time=True, threaded=False,
-                           workspace_id=snap.LOCAL_WORKSPACE_ID, allow_fakes=True, policy_name="scripted")
+    return run_sim_session(
+        p,
+        SimWiring(control_hz=50.0),
+        episodes=1,
+        episode_s=0.5,
+        sim_time=True,
+        threaded=False,
+        workspace_id=snap.LOCAL_WORKSPACE_ID,
+        allow_fakes=True,
+        policy_name="scripted",
+    )
 
 
 def test_sync_status_and_verify(tmp_path):
@@ -76,8 +88,10 @@ def test_an_unreachable_server_leaves_everything_buffered(tmp_path):
 
 def test_a_server_that_is_the_station_own_store_is_refused(tmp_path):
     p = tmp_path / "own.yaml"
-    p.write_text(f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/home/meta.db}}}}\n"
-                 f"blob: {{adapter: local, config: {{root: {tmp_path}/srvb}}}}\n")
+    p.write_text(
+        f"meta: {{adapter: sqlite, config: {{path: {tmp_path}/home/meta.db}}}}\n"
+        f"blob: {{adapter: local, config: {{root: {tmp_path}/srvb}}}}\n"
+    )
     out = agent("sync", "--server", str(p))
     assert out.exit_code == 2 and "this station's own" in out.output
 

@@ -1,4 +1,5 @@
 """The training view and the model-free loader audit."""
+
 import numpy as np
 import pytest
 from dataset_helpers import EpSpec, World
@@ -25,7 +26,9 @@ def test_a_clean_episode_gives_every_step_as_one_frame(world):
 
 
 def test_pause_sync_blend_and_rewind_frames_never_reach_a_training_view(world):
-    phases = {i: p for i, p in zip(range(2, 10), ["pause", "pause", "sync", "sync", "blend", "blend", "rewind", "rewind"])}
+    phases = {
+        i: p for i, p in zip(range(2, 10), ["pause", "pause", "sync", "sync", "blend", "blend", "rewind", "rewind"])
+    }
     assert set(phases.values()) == NON_TRAINING_PHASES
     world.add([EpSpec(lead=2, move=20, trail=2, phases=phases)])
     rev = world.revise([{"step": "curate"}]).revision
@@ -45,8 +48,12 @@ def test_frames_the_stop_latch_made_never_train(world):
 def test_the_view_holds_only_the_train_split_and_each_frame_carries_its_mix_weight(world):
     for _ in range(8):  # eight sessions: the split is by session
         world.add([EpSpec(source="sim")])
-    rev = world.revise([{"step": "mix", "params": {"weights": {"sim": 0.5}}},
-                        {"step": "split", "params": {"eval_fraction": 0.4, "seed": 5}}]).revision
+    rev = world.revise(
+        [
+            {"step": "mix", "params": {"weights": {"sim": 0.5}}},
+            {"step": "split", "params": {"eval_fraction": 0.4, "seed": 5}},
+        ]
+    ).revision
     view = training_view(world.ds, rev)
     assert {e.id for e in view.episodes} == set(rev.episodes_in("train")) and rev.episodes_in("eval")
     assert {f.weight for f in view.frames()} == {0.5}
@@ -58,8 +65,9 @@ def test_the_view_refuses_a_revision_with_a_held_out_episode(world):
     from rplat.data.revision import lock_held_out
 
     rev = world.revise([{"step": "curate"}]).revision
-    lock_held_out(world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member,
-                  episode_ids=[ids[0]])
+    lock_held_out(
+        world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member, episode_ids=[ids[0]]
+    )
     with pytest.raises(RevisionRefused, match="held-out"):
         training_view(world.ds, rev)
     report = audit_view(world.ds, rev)

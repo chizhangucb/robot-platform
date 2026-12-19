@@ -1,4 +1,5 @@
 """Round 2: the episode's own start, physics that is named, rebuild by contents, cleanup that finishes."""
+
 from pathlib import Path
 
 import pytest
@@ -17,8 +18,15 @@ from rplat.twin.scene import scene_from_sim6
 
 
 def _sealed(path: Path, *, mode: str = "teleop", source: str = "real") -> str:
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="ab" * 32, mode=mode, started_at_ns=1000)
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="ab" * 32,
+        mode=mode,
+        started_at_ns=1000,
+    )
     w = SessionWriter(path, meta, clock_ns=lambda: 1000)
     w.add_arm("follower", ["j0"], 50)
     w.begin_episode(new_id("ep"), source=source, t_ns=1000, initial_condition={"seed": 1})
@@ -73,8 +81,7 @@ def test_failure_recording_reset_matches_replay_reset(tmp_path, monkeypatch):
 
         def capture(ic):
             reset(ic)
-            seen.append((robot.truth()["ball_pos"], robot.truth()["tray_pos"],
-                         robot.data.qpos[robot._qadr].tolist()))
+            seen.append((robot.truth()["ball_pos"], robot.truth()["tray_pos"], robot.data.qpos[robot._qadr].tolist()))
 
         s0.scene_reset = capture
         return robot, s0
@@ -82,9 +89,15 @@ def test_failure_recording_reset_matches_replay_reset(tmp_path, monkeypatch):
     monkeypatch.setattr(sg, "_open", opened)
     path = tmp_path / "failure.mcap"
     _sid, eid, _ball, success = record_failure(
-        path, workspace_id="ws_0000000000000001", station_id="sta_0000000000000001",
-        snapshot_id="snap_0000000000000001", snapshot_digest="ab" * 32, task_id="task_0000000000000001",
-        seed=3, steps=4)
+        path,
+        workspace_id="ws_0000000000000001",
+        station_id="sta_0000000000000001",
+        snapshot_id="snap_0000000000000001",
+        snapshot_digest="ab" * 32,
+        task_id="task_0000000000000001",
+        seed=3,
+        steps=4,
+    )
     assert success is False
     index = Index(tmp_path / "index")
     index.ingest(path)
@@ -97,10 +110,20 @@ def test_failure_recording_reset_matches_replay_reset(tmp_path, monkeypatch):
     run_all(scene, state, image=True)
     # round 3 live lane: the episode's ball (radius 0.02, z 0.02) on a 0.04 m ball scene sits 20 mm inside the
     # table. That start is refused by name, never replayed.
-    with pytest.raises(ReproduceRefused, match="not physically valid for the loaded scene: ball_geom is 20.0 mm "
-                                               "inside table"):
-        reproduce(scene, state, episode, recorded.actions, twin_id="tw_0000000000000001", hz=recorded.hz,
-                  times_ns=recorded.times_ns, station_id=episode.station_id, states=recorded.states)
+    with pytest.raises(
+        ReproduceRefused, match="not physically valid for the loaded scene: ball_geom is 20.0 mm inside table"
+    ):
+        reproduce(
+            scene,
+            state,
+            episode,
+            recorded.actions,
+            twin_id="tw_0000000000000001",
+            hz=recorded.hz,
+            times_ns=recorded.times_ns,
+            station_id=episode.station_id,
+            states=recorded.states,
+        )
     assert seen[1][0] == pytest.approx(seen[0][0])  # the replay applied the episode's ball, then refused it
 
 

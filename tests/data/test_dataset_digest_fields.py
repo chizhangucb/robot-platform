@@ -7,6 +7,7 @@ byte check) and each must be in ``VIEW_FIELDS`` (or be a raw file location, whic
 of ``Episode``, ``Session``, ``DatasetRevision``, ``Split`` and ``Derivation`` is mutated: a field the digest covers
 fails ``verify_revision``; any other field leaves the frames and the stats exactly as they were. The mutation tables
 are keyed by the schema's own field lists, so a field added to a record fails here until it is classified."""
+
 from datetime import timedelta
 
 import pytest
@@ -27,8 +28,11 @@ from rplat.schema import DatasetRevision, Derivation, Episode, HeldOutSet, Sessi
 from rplat.schema.data import PolicyLoad, Rights
 from rplat.schema.examples import example_action_spec
 
-STEPS = [{"step": "trim_idle"}, {"step": "mix", "params": {"weights": {"sim": 1}}},
-         {"step": "split", "params": {"eval_fraction": 0.5, "seed": 0}}]
+STEPS = [
+    {"step": "trim_idle"},
+    {"step": "mix", "params": {"weights": {"sim": 1}}},
+    {"step": "split", "params": {"eval_fraction": 0.5, "seed": 0}},
+]
 
 
 @pytest.fixture(scope="module")
@@ -170,8 +174,13 @@ def test_every_episode_field_is_in_the_digest_or_cannot_change_frames(world, mon
 
 def session_mutations(s):
     spec = example_action_spec()
-    load = PolicyLoad(checkpoint_id=new_id("ck"), norm_stats_id=None, action_spec=spec,
-                      action_spec_sha256=spec.sha256(), log_time_ns=1)
+    load = PolicyLoad(
+        checkpoint_id=new_id("ck"),
+        norm_stats_id=None,
+        action_spec=spec,
+        action_spec_sha256=spec.sha256(),
+        log_time_ns=1,
+    )
     return {
         "id": {"id": new_id("ses")},
         "workspace_id": {"workspace_id": new_id("ws")},
@@ -248,8 +257,12 @@ def revision_mutations(w, rev):
         "parent_id": {"parent_id": base.id},  # covered through the parent's digest
         "derivation_id": {"derivation_id": base.derivation_id},  # covered through the derivation's content
         "episode_ids": {"episode_ids": (*rev.episode_ids, extra)},
-        "splits": {"splits": (Split(name="train", role="train", episode_ids=ev.episode_ids),
-                              Split(name="eval", role="eval", episode_ids=train.episode_ids))},
+        "splits": {
+            "splits": (
+                Split(name="train", role="train", episode_ids=ev.episode_ids),
+                Split(name="eval", role="eval", episode_ids=train.episode_ids),
+            )
+        },
         "mix": {"mix": {"sim": 2.0}},
         "held_out_set_id": ({"held_out_set_id": held.id}, held),  # covered through the set's episodes
         "digest": {"digest": "0" * 64},
@@ -276,8 +289,11 @@ def test_every_revision_field_is_in_the_digest_or_cannot_change_frames(world, mo
 def test_every_split_field_is_in_the_digest(world, field):
     rev = world.rev
     train = next(s for s in rev.splits if s.role == "train")
-    update = {"name": {"name": "fit"}, "role": {"role": "eval"},
-              "episode_ids": {"episode_ids": train.episode_ids[:-1]}}[field]
+    update = {
+        "name": {"name": "fit"},
+        "role": {"role": "eval"},
+        "episode_ids": {"episode_ids": train.episode_ids[:-1]},
+    }[field]
     splits = tuple(Split.model_validate({**s.model_dump(), **update}) if s is train else s for s in rev.splits)
     changed = DatasetRevision.model_validate({**rev.model_dump(), "splits": splits})
     assert_digest_or_same_frames(world, changed, True)

@@ -1,4 +1,5 @@
 """``rplat checkpoint latency`` measures on this host and records it; ``rplat run --checkpoint`` runs only after."""
+
 import json
 
 from a10_kit import RATE
@@ -46,4 +47,6 @@ def test_latency_refuses_an_unknown_or_tampered_checkpoint(trained, monkeypatch)
     trained.platform.blob.put(key, trained.platform.blob.get(key)[:-1] + b"\x01")
     r = cli(trained, monkeypatch, "checkpoint", "latency", trained.outcome.checkpoint.id)
     assert r.exit_code == 2 and "sha256" in r.output
-    assert not any(k.startswith("latency/") for k in trained.platform.meta.get(Checkpoint, trained.outcome.checkpoint.id).metrics)
+    assert not any(
+        k.startswith("latency/") for k in trained.platform.meta.get(Checkpoint, trained.outcome.checkpoint.id).metrics
+    )

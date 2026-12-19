@@ -9,6 +9,7 @@
   the generation it was read at is still the current one, fresh reads included, a bounded number of tries
   (``rights.settled``), then refused.
 """
+
 from unittest.mock import patch
 
 import pytest
@@ -127,16 +128,20 @@ def test_a_row_written_during_the_retry_is_never_allowed_past(world, monkeypatch
     shared = R.RightsRead(world.ds)
     assert R.licence_problem(world.ds, world.eid, shared) is None
     world.index.add_label(world.eid, "label", "new-generation")
-    _write_on_reads(monkeypatch, lambda: side_door_license(world.index, world.eid, "internal",
-                                                           member_id="mem_unrecorded"), skip=shared)
+    _write_on_reads(
+        monkeypatch,
+        lambda: side_door_license(world.index, world.eid, "internal", member_id="mem_unrecorded"),
+        skip=shared,
+    )
     assert ENTRIES[entry](world, world.eid, shared) is False
     assert R.licence_problem(world.ds, world.eid) is not None
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_a_row_written_during_a_fresh_call_is_never_allowed_past(world, monkeypatch, entry):
-    _write_on_reads(monkeypatch, lambda: side_door_license(world.index, world.eid, "internal",
-                                                           member_id="mem_unrecorded"))
+    _write_on_reads(
+        monkeypatch, lambda: side_door_license(world.index, world.eid, "internal", member_id="mem_unrecorded")
+    )
     assert ENTRIES[entry](world, world.eid, None) is False
 
 

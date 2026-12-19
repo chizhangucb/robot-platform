@@ -1,4 +1,5 @@
 """bc_mlp: the artifact is exact bytes, refused when anything is off, and the policy returns absolute rows."""
+
 import struct
 
 import numpy as np
@@ -49,28 +50,31 @@ def _with_header(data: bytes, change) -> bytes:
     import json
 
     (n,) = struct.unpack("<Q", data[8:16])
-    h = json.loads(data[16:16 + n])
+    h = json.loads(data[16 : 16 + n])
     change(h)
     head = bc_mlp.canonical(h)
-    return data[:8] + struct.pack("<Q", len(head)) + head + data[16 + n:]
+    return data[:8] + struct.pack("<Q", len(head)) + head + data[16 + n :]
 
 
-@pytest.mark.parametrize("bad, why", [
-    (lambda d: b"NOTBCMLP" + d[8:], "magic"),
-    (lambda d: d[:-8], "short"),
-    (lambda d: d + b"\0" * 8, "past its last array"),
-    (lambda d: d[:16], "length"),
-    (lambda d: _with_header(d, lambda h: h.pop("norm")), "missing keys"),
-    (lambda d: _with_header(d, lambda h: h.update(extra=1)), "unknown keys"),
-    (lambda d: _with_header(d, lambda h: h["norm"].update(state_std=[0.0] * 6)), "<= 0"),
-    (lambda d: _with_header(d, lambda h: h.update(horizon=0)), "horizon"),
-    (lambda d: _with_header(d, lambda h: h.update(dt=-1)), "dt"),
-    (lambda d: _with_header(d, lambda h: h["arrays"][0].update(shape=[6, 63])), "W0"),
-    (lambda d: _with_header(d, lambda h: h.update(activation="relu")), "activation"),
-    (lambda d: _with_header(d, lambda h: h["norm"].update(stats_id="ns_x")), "both set or both null"),
-    (lambda d: _with_header(d, lambda h: h["norm"].update(action_min=[1.0] * 6, action_max=[0.0] * 6)), "above"),
-    (lambda d: _with_header(d, lambda h: h["norm"].pop("action_max")), "exactly"),
-])
+@pytest.mark.parametrize(
+    "bad, why",
+    [
+        (lambda d: b"NOTBCMLP" + d[8:], "magic"),
+        (lambda d: d[:-8], "short"),
+        (lambda d: d + b"\0" * 8, "past its last array"),
+        (lambda d: d[:16], "length"),
+        (lambda d: _with_header(d, lambda h: h.pop("norm")), "missing keys"),
+        (lambda d: _with_header(d, lambda h: h.update(extra=1)), "unknown keys"),
+        (lambda d: _with_header(d, lambda h: h["norm"].update(state_std=[0.0] * 6)), "<= 0"),
+        (lambda d: _with_header(d, lambda h: h.update(horizon=0)), "horizon"),
+        (lambda d: _with_header(d, lambda h: h.update(dt=-1)), "dt"),
+        (lambda d: _with_header(d, lambda h: h["arrays"][0].update(shape=[6, 63])), "W0"),
+        (lambda d: _with_header(d, lambda h: h.update(activation="relu")), "activation"),
+        (lambda d: _with_header(d, lambda h: h["norm"].update(stats_id="ns_x")), "both set or both null"),
+        (lambda d: _with_header(d, lambda h: h["norm"].update(action_min=[1.0] * 6, action_max=[0.0] * 6)), "above"),
+        (lambda d: _with_header(d, lambda h: h["norm"].pop("action_max")), "exactly"),
+    ],
+)
 def test_a_bad_artifact_is_refused_with_the_reason(bad, why):
     data = policy().to_bytes()
     with pytest.raises(ValueError, match=why):

@@ -7,6 +7,7 @@ a run that never stopped. Every EVERY steps it writes ``step-NNNNNN.json`` into 
 through a dot name, then renamed). On start it loads the newest checkpoint there. At the end it writes
 ``final.json`` with the weights and the step it resumed from.
 """
+
 import json
 import os
 import random

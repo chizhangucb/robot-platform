@@ -6,6 +6,7 @@ Pass: the ball is visible in every PNG and the judge reports the outcome. The th
 and the overhead again at tick 500. The PNGs come from the MuJoCo renderer when
 this machine has a GL context, else from the flat renderer.
 """
+
 import os
 from pathlib import Path
 
@@ -63,7 +64,9 @@ def test_500_ticks_under_the_scripted_policy_three_pngs_and_the_judge(tmp_path):
 
     verdict = slots.create("judge", "sim_truth").judge(Evidence("ep_0000000000000010", "ball_into_tray", robot.truth()))
     assert verdict.outcome == "success", verdict
-    print(f"\nlive: {TICKS} ticks, {s0.counts['commands']} System 0 commands, clamps "
-          f"{ {k: v for k, v in s0.counts.items() if k != 'commands'} }")
+    print(
+        f"\nlive: {TICKS} ticks, {s0.counts['commands']} System 0 commands, clamps "
+        f"{ {k: v for k, v in s0.counts.items() if k != 'commands'} }"
+    )
     print(f"live: renderer {name}, ball pixels {visible}, PNGs in {out}")
     print(f"live: judge {verdict.outcome} (confidence {verdict.confidence}): {verdict.reason}")

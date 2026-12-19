@@ -1,5 +1,6 @@
 """CHI-1024: every YAML settings or config file rplat reads refuses a key stated twice, naming the key and both
 lines, instead of keeping the last one. Every file with unique keys loads exactly as ``yaml.safe_load`` reads it."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,17 +23,20 @@ def _w(tmp_path: Path, name: str, text: str) -> Path:
 # ---------------------------------------------------------------- the shared loader
 
 
-@pytest.mark.parametrize("text,path,lines", [
-    (DUP, "a", (1, 3)),
-    ('spend:\n  ask_above: "1.00"\n  ask_above: "500.00"\n', "spend.ask_above", (2, 3)),
-    ('spend: {total_cap: "5.00", ask_above: "1.00"}\nspend: {total_cap: "500.00"}\n', "spend", (1, 2)),
-    ('spend:\n  total_cap: "5.00"\n  "total_cap": "500.00"\n', "spend.total_cap", (2, 3)),  # quoted is the same key
-    ("x:\n  yes: 1\n  true: 2\n", "x.true", (2, 3)),  # both read as true
-    ("x:\n  1: a\n  0x1: b\n", "x.1", (2, 3)),  # both read as 1
-    ("l:\n  - {k: 1, k: 2}\n", "l.[0].k", (2, 2)),
-    ("x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: *x\n  <<: *y\n", "z.<<", (4, 5)),  # two merge keys in one mapping
-    ("=: 1\n'=': 2\n", "=", (1, 2)),  # a bare = (YAML's value tag) is built as the string '=', like '='
-])
+@pytest.mark.parametrize(
+    "text,path,lines",
+    [
+        (DUP, "a", (1, 3)),
+        ('spend:\n  ask_above: "1.00"\n  ask_above: "500.00"\n', "spend.ask_above", (2, 3)),
+        ('spend: {total_cap: "5.00", ask_above: "1.00"}\nspend: {total_cap: "500.00"}\n', "spend", (1, 2)),
+        ('spend:\n  total_cap: "5.00"\n  "total_cap": "500.00"\n', "spend.total_cap", (2, 3)),  # quoted is the same key
+        ("x:\n  yes: 1\n  true: 2\n", "x.true", (2, 3)),  # both read as true
+        ("x:\n  1: a\n  0x1: b\n", "x.1", (2, 3)),  # both read as 1
+        ("l:\n  - {k: 1, k: 2}\n", "l.[0].k", (2, 2)),
+        ("x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: *x\n  <<: *y\n", "z.<<", (4, 5)),  # two merge keys in one mapping
+        ("=: 1\n'=': 2\n", "=", (1, 2)),  # a bare = (YAML's value tag) is built as the string '=', like '='
+    ],
+)
 def test_a_key_stated_twice_is_refused_by_path_and_both_lines(text, path, lines):
     with pytest.raises(yamlfile.DuplicateKey) as e:
         yamlfile.load(text)
@@ -42,8 +46,14 @@ def test_a_key_stated_twice_is_refused_by_path_and_both_lines(text, path, lines)
 
 
 FORMS = [
-    "", "# only a comment\n", "a: 1\n", "a: {b: [1, 2, {c: d}]}\n", "- 1\n- 2\n", "just text\n",
-    'spend:\r\n  total_cap: "20.00"\r\n', '\ufeffspend:\n  total_cap: "20.00"\n',  # CRLF, byte order mark
+    "",
+    "# only a comment\n",
+    "a: 1\n",
+    "a: {b: [1, 2, {c: d}]}\n",
+    "- 1\n- 2\n",
+    "just text\n",
+    'spend:\r\n  total_cap: "20.00"\r\n',
+    '\ufeffspend:\n  total_cap: "20.00"\n',  # CRLF, byte order mark
     'base: &m "20.00"\nspend:\n  total_cap: *m\n',  # anchor and alias
     'x: &x {total_cap: "500.00", ask_above: "1.00"}\nspend:\n  <<: *x\n  ask_above: "2.00"\n',  # merge, own key wins
     "x: &x {a: 1}\ny: &y {b: 2}\nz:\n  <<: [*x, *y]\n  c: 3\n",  # merge of a list
@@ -52,7 +62,10 @@ FORMS = [
     "a: !!str 017\nb: 017\nc: 0x14\nd: 20:00\ne: .nan\nf: ~\n",
     'a: |\n  20.00\nb: >-\n  x\n  y\nc: "20\\\n  .00"\n',
     # a bare = as a key is YAML's value tag; PyYAML builds it as the string '=' while building the mapping
-    "=: 1\n", "config: {=: literal}\n", "l:\n  - {=: x}\n", "x: &x {=: 1}\ny:\n  <<: *x\n  b: 2\n",
+    "=: 1\n",
+    "config: {=: literal}\n",
+    "l:\n  - {=: x}\n",
+    "x: &x {=: 1}\ny:\n  <<: *x\n  b: 2\n",
     "? &k =\n: 1\nb: *k\n",  # the same node as a key, then as a value: PyYAML reads both as '='
 ]
 
@@ -64,8 +77,11 @@ def test_unique_keys_load_exactly_as_safe_load_reads_them(text):
 
 
 def test_every_yaml_file_in_the_repo_loads_as_before():
-    files = [p for p in ROOT.rglob("*.y*ml") if ".venv" not in p.parts and ".tmp" not in p.parts
-             and ".git" not in p.parts and "node_modules" not in p.parts]
+    files = [
+        p
+        for p in ROOT.rglob("*.y*ml")
+        if ".venv" not in p.parts and ".tmp" not in p.parts and ".git" not in p.parts and "node_modules" not in p.parts
+    ]
     assert files
     for p in files:
         text = p.read_text(encoding="utf-8")
@@ -77,12 +93,18 @@ def test_a_self_referencing_alias_still_loads_and_never_hangs():
     assert got["a"][0] is got["a"]
 
 
-@pytest.mark.parametrize("text", [
-    "a: 1\n---\na: 2\n", "a: [1\n", "\ta: 1\n", "? [1, 2]\n: x\n",
-    "a: =\n",  # a bare = as a value: the safe loader has no constructor for it
-    "a: &k =\nc: {*k : 1}\n",  # the same, even when that node is used as a key later on
-    "o: !!omap [{=: 1}]\n",  # an ordered map builds its keys without PyYAML's mapping rewrite
-])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a: 1\n---\na: 2\n",
+        "a: [1\n",
+        "\ta: 1\n",
+        "? [1, 2]\n: x\n",
+        "a: =\n",  # a bare = as a value: the safe loader has no constructor for it
+        "a: &k =\nc: {*k : 1}\n",  # the same, even when that node is used as a key later on
+        "o: !!omap [{=: 1}]\n",  # an ordered map builds its keys without PyYAML's mapping rewrite
+    ],
+)
 def test_what_safe_load_refuses_is_still_refused(text):
     with pytest.raises(yaml.YAMLError):
         yaml.safe_load(text)
@@ -147,11 +169,19 @@ def _improve_settings(tmp_path):
     return read_config(_w(tmp_path, "improve.yaml", DUP))
 
 
-@pytest.mark.parametrize("load,name", [
-    (_config, "rplat.yaml"), (_wiring, "station.yaml"), (_scene, "scene.yaml"),
-    (_randomization, "randomize.yaml"), (_revision_recipe, "revision.yaml"), (_train_recipe, "train.yaml"),
-    (_recipe_config, "recipe.yaml"), (_improve_settings, "improve.yaml"),
-])
+@pytest.mark.parametrize(
+    "load,name",
+    [
+        (_config, "rplat.yaml"),
+        (_wiring, "station.yaml"),
+        (_scene, "scene.yaml"),
+        (_randomization, "randomize.yaml"),
+        (_revision_recipe, "revision.yaml"),
+        (_train_recipe, "train.yaml"),
+        (_recipe_config, "recipe.yaml"),
+        (_improve_settings, "improve.yaml"),
+    ],
+)
 def test_every_settings_loader_refuses_a_duplicate_key_naming_the_file(tmp_path, load, name):
     with pytest.raises(ValueError) as e:
         load(tmp_path)
@@ -164,8 +194,12 @@ def test_money_settings_with_a_duplicate_key_refuse_every_paid_job(tmp_path):
     from rplat.improve.ledger import SpendPolicy
     from rplat.improve.promote import RegressionRule
 
-    _w(tmp_path, "improve.yaml", 'spend:\n  total_cap: "100.00"\n  ask_above: "1.00"\n  ask_above: "500.00"\n'
-                                 "regression: {metric: success_rate, max_drop: 0.1}\n")
+    _w(
+        tmp_path,
+        "improve.yaml",
+        'spend:\n  total_cap: "100.00"\n  ask_above: "1.00"\n  ask_above: "500.00"\n'
+        "regression: {metric: success_rate, max_drop: 0.1}\n",
+    )
     pol = SpendPolicy.load(tmp_path)
     assert pol.ask_above is None and pol.total_cap is None
     assert any("duplicate key 'spend.ask_above' at line 3 and line 4" in p for p in pol.paid_problems())
@@ -198,10 +232,13 @@ def test_a_bare_equals_key_reads_as_main_read_it_in_every_kind_of_file(tmp_path)
     assert _front_matter_license(b"---\nlicense: apache-2.0\n=: x\n---\n# card\n") == ("apache-2.0", None)
     assert _front_matter_license(b"---\nlicense: apache-2.0\nconfigs:\n  - {=: x}\n---\n") == ("apache-2.0", None)
     _w(tmp_path, "improve.yaml", 'spend: {total_cap: "20.00", ask_above: "5.00"}\n_notes: {=: x}\n')
-    problems = SpendPolicy.load(tmp_path).paid_problems()  # refused as main refuses it: by section name, not as bad YAML
+    problems = SpendPolicy.load(
+        tmp_path
+    ).paid_problems()  # refused as main refuses it: by section name, not as bad YAML
     assert len(problems) == 1 and "unknown sections ['_notes']" in problems[0], problems
-    blob = Config.load(_w(tmp_path, "rplat.yaml", "blob:\n  adapter: local\n  config:\n    =: literal\n"),
-                       create_home=False).blob
+    blob = Config.load(
+        _w(tmp_path, "rplat.yaml", "blob:\n  adapter: local\n  config:\n    =: literal\n"), create_home=False
+    ).blob
     assert blob.config == {"=": "literal"}
 
 

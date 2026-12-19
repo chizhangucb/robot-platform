@@ -1,4 +1,5 @@
 """Training a checkpoint from a revision: deterministic, checked reads only, nothing left behind by a failed job."""
+
 import json
 import sys
 
@@ -31,7 +32,9 @@ def test_the_checkpoint_records_lineage_and_execution_settings(trained):
     rev = trained.revised.revision
     ex = ck.execution
     assert ck.dataset_revision_id == rev.id and ck.training_job_id == trained.outcome.job.id
-    assert ex.norm_stats_id == trained.revised.stats.id and ex.extra["norm_stats_digest"] == trained.revised.stats.digest
+    assert (
+        ex.norm_stats_id == trained.revised.stats.id and ex.extra["norm_stats_digest"] == trained.revised.stats.digest
+    )
     assert ex.extra["revision_digest"] == rev.digest and ex.extra["seed"] == 0
     stated = ck.model_dump(mode="json")["execution"]["extra"]
     assert stated["recipe"] == recipe().to_dict() and ex.extra["recipe_sha256"] == recipe().digest()
@@ -71,10 +74,18 @@ def test_eval_and_held_out_episodes_never_reach_training(trained, monkeypatch):
     p = trained.platform
     sids = [r.session_id for r in trained.sessions]
     member = new_id("mem")
-    rev = build_revision(p, sids, name="split", member=member,
-                         held_out={"episodes": [p.meta.find(Episode, session_id=sids[0])[0].id]},
-                         steps=[{"step": "integrity"}, {"step": "split", "params": {"eval_fraction": 0.5, "seed": 3}},
-                                {"step": "stats"}])
+    rev = build_revision(
+        p,
+        sids,
+        name="split",
+        member=member,
+        held_out={"episodes": [p.meta.find(Episode, session_id=sids[0])[0].id]},
+        steps=[
+            {"step": "integrity"},
+            {"step": "split", "params": {"eval_fraction": 0.5, "seed": 3}},
+            {"step": "stats"},
+        ],
+    )
     seen = {}
     real = bc.write_dataset
 
@@ -94,8 +105,16 @@ def test_an_episode_held_out_after_the_revision_was_made_refuses_training(traine
 
     rev = trained.revised.revision
     ds = ckm_ds(trained)
-    lock_held_out(ds, workspace_id=WS, task_id=rev.task_id, member_id=trained.member,
-                  episode_ids=[rev.episode_ids[0]], fraction=0.0, seed=0, candidates=list(rev.episode_ids))
+    lock_held_out(
+        ds,
+        workspace_id=WS,
+        task_id=rev.task_id,
+        member_id=trained.member,
+        episode_ids=[rev.episode_ids[0]],
+        fraction=0.0,
+        seed=0,
+        candidates=list(rev.episode_ids),
+    )
     n = len(trained.platform.meta.find(Checkpoint))
     with pytest.raises(TrainingRefused, match="held"):
         train(trained)
@@ -150,8 +169,10 @@ class Rewired:
         return getattr(self.inner, name)
 
 
-CRASH = ("import sys, pathlib; a = sys.argv[1:]; out = pathlib.Path(a[a.index('--out') + 1]); "
-         "out.mkdir(parents=True); (out / 'model.bcmlp').write_bytes(b'RPLATBC1 partial'); sys.exit(7)")
+CRASH = (
+    "import sys, pathlib; a = sys.argv[1:]; out = pathlib.Path(a[a.index('--out') + 1]); "
+    "out.mkdir(parents=True); (out / 'model.bcmlp').write_bytes(b'RPLATBC1 partial'); sys.exit(7)"
+)
 
 
 def compute_for(t, code=None):
@@ -164,8 +185,13 @@ def compute_for(t, code=None):
 def test_a_crashed_job_yields_no_checkpoint_and_no_artifact(trained):
     n = len(trained.platform.meta.find(Checkpoint))
     with pytest.raises(TrainingFailed, match="exit status 7") as e:
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(),
-                         member_id=trained.member, compute=compute_for(trained, CRASH))
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(),
+            member_id=trained.member,
+            compute=compute_for(trained, CRASH),
+        )
     job = trained.platform.meta.get(TrainingJob, e.value.job_id)
     assert job.status == "failed" and "exit status 7" in job.log and job.output_checkpoint_id is None
     nothing_stored(trained, n)
@@ -175,19 +201,31 @@ def test_a_timed_out_job_yields_no_checkpoint_and_no_artifact(trained):
     n = len(trained.platform.meta.find(Checkpoint))
     slow = "import time; time.sleep(60)"
     with pytest.raises(TrainingFailed, match="timed out") as e:
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id,
-                         recipe=recipe(max_seconds=0.5), member_id=trained.member, compute=compute_for(trained, slow))
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(max_seconds=0.5),
+            member_id=trained.member,
+            compute=compute_for(trained, slow),
+        )
     assert trained.platform.meta.get(TrainingJob, e.value.job_id).status == "failed"
     nothing_stored(trained, n)
 
 
 def test_an_exit_0_with_a_wrong_artifact_yields_nothing(trained):
     n = len(trained.platform.meta.find(Checkpoint))
-    liar = ("import sys, pathlib; a = sys.argv[1:]; out = pathlib.Path(a[a.index('--out') + 1]); "
-            "out.mkdir(parents=True); (out / 'model.bcmlp').write_bytes(b'not an artifact')")
+    liar = (
+        "import sys, pathlib; a = sys.argv[1:]; out = pathlib.Path(a[a.index('--out') + 1]); "
+        "out.mkdir(parents=True); (out / 'model.bcmlp').write_bytes(b'not an artifact')"
+    )
     with pytest.raises(TrainingFailed, match="does not load"):
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(),
-                         member_id=trained.member, compute=compute_for(trained, liar))
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(),
+            member_id=trained.member,
+            compute=compute_for(trained, liar),
+        )
     nothing_stored(trained, n)
 
 
@@ -200,8 +238,13 @@ def test_an_interrupt_while_waiting_stops_the_job_and_records_it(trained, monkey
     monkeypatch.setattr(c.inner, "wait", boom)
     n = len(trained.platform.meta.find(Checkpoint))
     with pytest.raises(KeyboardInterrupt):
-        train_checkpoint(trained.platform, revision_id=trained.revised.revision.id, recipe=recipe(),
-                         member_id=trained.member, compute=c)
+        train_checkpoint(
+            trained.platform,
+            revision_id=trained.revised.revision.id,
+            recipe=recipe(),
+            member_id=trained.member,
+            compute=c,
+        )
     assert c.inner.active() == ()
     jobs = [j for j in trained.platform.meta.find(TrainingJob) if j.status == "failed"]
     assert jobs and "KeyboardInterrupt" in jobs[-1].log
@@ -237,13 +280,16 @@ def test_a_failure_after_the_commit_stores_no_checkpoint_and_keeps_the_content_a
 # ---------------------------------------------------------------- the recipe and the command line
 
 
-@pytest.mark.parametrize("change, why", [
-    (lambda d: d["train"].pop("seed"), "missing"),
-    (lambda d: d.update(trainer="lerobot"), "trainer"),
-    (lambda d: d["execution"].update(steps_per_call=10), "steps_per_call"),
-    (lambda d: d.update(max_seconds=0), "max_seconds"),
-    (lambda d: d.update(extra=1), "unknown"),
-])
+@pytest.mark.parametrize(
+    "change, why",
+    [
+        (lambda d: d["train"].pop("seed"), "missing"),
+        (lambda d: d.update(trainer="lerobot"), "trainer"),
+        (lambda d: d["execution"].update(steps_per_call=10), "steps_per_call"),
+        (lambda d: d.update(max_seconds=0), "max_seconds"),
+        (lambda d: d.update(extra=1), "unknown"),
+    ],
+)
 def test_a_recipe_must_state_everything(change, why):
     d = recipe_dict()
     change(d)
@@ -255,13 +301,17 @@ def test_rplat_train_gives_a_checkpoint_id(trained, tmp_path, monkeypatch):
     monkeypatch.setenv("RPLAT_HOME", str(trained.platform.home))
     f = tmp_path / "bc.yaml"
     f.write_text(yaml.safe_dump(recipe_dict(seed=4)))
-    r = CliRunner().invoke(build_app(), ["train", "--revision", trained.revised.revision.id, "--recipe", str(f),
-                                         "--member", trained.member])
+    r = CliRunner().invoke(
+        build_app(),
+        ["train", "--revision", trained.revised.revision.id, "--recipe", str(f), "--member", trained.member],
+    )
     assert r.exit_code == 0, r.output
     ck_id = r.output.split()[0]
     assert ck_id.startswith("ck_") and trained.platform.meta.get(Checkpoint, ck_id).execution.extra["seed"] == 4
-    r = CliRunner().invoke(build_app(), ["--json", "train", "--revision", "ds_0000000000000000", "--recipe", str(f),
-                                         "--member", trained.member])
+    r = CliRunner().invoke(
+        build_app(),
+        ["--json", "train", "--revision", "ds_0000000000000000", "--recipe", str(f), "--member", trained.member],
+    )
     assert r.exit_code == 2 and "no dataset revision" in r.output
     r = CliRunner().invoke(build_app(), ["checkpoint", "show", ck_id, "--json"])
     assert r.exit_code == 0 and json.loads(r.output)["id"] == ck_id
@@ -310,8 +360,16 @@ def test_a_twin_jobs_checkpoint_landing_first_is_reused_and_keeps_its_latency(tr
 
     meta = trained.platform.meta
     ck_id = trained.outcome.checkpoint.id
-    r = lat.LatencyResult(host=lat.host_id(), artifact_sha256=trained.outcome.artifact_sha256, calls=500, p50_ms=0.1,
-                          p99_ms=0.2, max_ms=0.3, load1=1.0, measured_at=1.0)
+    r = lat.LatencyResult(
+        host=lat.host_id(),
+        artifact_sha256=trained.outcome.artifact_sha256,
+        calls=500,
+        p50_ms=0.1,
+        p99_ms=0.2,
+        max_ms=0.3,
+        load1=1.0,
+        measured_at=1.0,
+    )
     lat.record(meta, ck_id, r)
     real = meta.try_get
     seen = {"n": 0}

@@ -7,6 +7,7 @@
   reply a client parses (at its byte bound, the most objects the length caps allow) decodes well under 5 ms.
 - A reply that trickles in is cut off at the call's deadline, not waited out byte by byte.
 """
+
 import contextlib
 import os
 import shutil
@@ -52,8 +53,14 @@ def policy(name):
 def remote(wire, name, address):
     p = policy(name)
     keys = keys_for(wire, p.observation_spec())
-    s = {"observation_spec": p.observation_spec(), "action_spec": p.action_spec(), "horizon": p.horizon,
-         "dt": getattr(p, "dt", None) or 0.05, "keys": keys, "timeout_s": 1.0}
+    s = {
+        "observation_spec": p.observation_spec(),
+        "action_spec": p.action_spec(),
+        "horizon": p.horizon,
+        "dt": getattr(p, "dt", None) or 0.05,
+        "keys": keys,
+        "timeout_s": 1.0,
+    }
     if wire == "openpi":
         server = FakeOpenpiServer(p, keys, address=address)
     else:
@@ -90,9 +97,12 @@ def test_the_client_adds_at_most_5_ms_per_call_on_localhost(wire, served):
         probe = round_trips(client, calls=100, warmup=10, seed=1)
     overhead = statistics.median(there) - statistics.median(here)
     p99 = sorted(there)[int(0.99 * len(there)) - 1]
-    print(f"\n{wire} {served}: in process median {statistics.median(here):.3f} ms; over localhost median "
-          f"{statistics.median(there):.3f} ms, p99 {p99:.3f} ms; overhead {overhead:.3f} ms (budget {BUDGET_MS} ms); "
-          f"host probe p99 {probe['p99_ms']:.3f} ms; load average {os.getloadavg()[0]:.2f}", file=sys.stderr)
+    print(
+        f"\n{wire} {served}: in process median {statistics.median(here):.3f} ms; over localhost median "
+        f"{statistics.median(there):.3f} ms, p99 {p99:.3f} ms; overhead {overhead:.3f} ms (budget {BUDGET_MS} ms); "
+        f"host probe p99 {probe['p99_ms']:.3f} ms; load average {os.getloadavg()[0]:.2f}",
+        file=sys.stderr,
+    )
     assert overhead <= BUDGET_MS, f"the {wire} client adds {overhead:.3f} ms per call (budget {BUDGET_MS} ms)"
 
 
@@ -109,8 +119,11 @@ def test_a_4_mb_reply_is_refused_within_milliseconds_of_being_sent(wire):
             times.append((time.monotonic() - server.fault_sent) * 1000)
             client.reset()
     times.sort()
-    print(f"\n{wire}: 4 MB reply refused {times[3]:.2f} ms (median of 7) after the server sent it, max "
-          f"{times[-1]:.2f} ms; load average {os.getloadavg()[0]:.2f}", file=sys.stderr)
+    print(
+        f"\n{wire}: 4 MB reply refused {times[3]:.2f} ms (median of 7) after the server sent it, max "
+        f"{times[-1]:.2f} ms; load average {os.getloadavg()[0]:.2f}",
+        file=sys.stderr,
+    )
     assert times[3] < 10.0
 
 
@@ -148,8 +161,11 @@ def test_the_worst_reply_a_client_parses_decodes_well_inside_a_stop(wire):
         mod.unpack(body, max_len=mod.REPLY_MAX_LEN, what="x")
         times.append((time.perf_counter() - t0) * 1000)
     times.sort()
-    print(f"\n{wire}: parse of {len(body)} bytes ({body.count(0)} objects): median {times[7]:.3f} ms, max {times[-1]:.3f} ms; load average "
-          f"{os.getloadavg()[0]:.2f}", file=sys.stderr)
+    print(
+        f"\n{wire}: parse of {len(body)} bytes ({body.count(0)} objects): median {times[7]:.3f} ms, max {times[-1]:.3f} ms; load average "
+        f"{os.getloadavg()[0]:.2f}",
+        file=sys.stderr,
+    )
     assert times[7] < 5.0
 
 
@@ -174,11 +190,16 @@ def test_a_reply_that_trickles_in_is_cut_off_at_the_deadline():
                 buf = b""
                 while b"\r\n\r\n" not in buf:
                     buf += conn.recv(4096)
-                key = [ln.split(b":", 1)[1].strip() for ln in buf.split(b"\r\n")
-                       if ln.lower().startswith(b"sec-websocket-key")][0]
+                key = [
+                    ln.split(b":", 1)[1].strip()
+                    for ln in buf.split(b"\r\n")
+                    if ln.lower().startswith(b"sec-websocket-key")
+                ][0]
                 accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
-                conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                             b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+                conn.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+                )
                 md = packb({"rplat/identity": "settings:" + "0" * 64})
                 conn.sendall(bytes([0x82, len(md)]) + md)
                 conn.recv(65536)
@@ -190,9 +211,15 @@ def test_a_reply_that_trickles_in_is_cut_off_at_the_deadline():
 
     threading.Thread(target=serve, daemon=True).start()
     try:
-        c = OpenpiPolicy.connect(f"unix://{path}", observation_spec=p.observation_spec(), action_spec=p.action_spec(),
-                                 horizon=p.horizon, dt=p.dt, keys=keys_for("openpi", p.observation_spec()),
-                                 timeout_s=0.3)
+        c = OpenpiPolicy.connect(
+            f"unix://{path}",
+            observation_spec=p.observation_spec(),
+            action_spec=p.action_spec(),
+            horizon=p.horizon,
+            dt=p.dt,
+            keys=keys_for("openpi", p.observation_spec()),
+            timeout_s=0.3,
+        )
         try:
             t0 = time.monotonic()
             with pytest.raises(RemoteTimeout):
@@ -200,8 +227,11 @@ def test_a_reply_that_trickles_in_is_cut_off_at_the_deadline():
             took = time.monotonic() - t0
         finally:
             c.close()
-        print(f"\ntrickling reply cut off after {took * 1000:.1f} ms (timeout 300 ms); load average "
-              f"{os.getloadavg()[0]:.2f}", file=sys.stderr)
+        print(
+            f"\ntrickling reply cut off after {took * 1000:.1f} ms (timeout 300 ms); load average "
+            f"{os.getloadavg()[0]:.2f}",
+            file=sys.stderr,
+        )
         assert 0.25 <= took < 0.45
     finally:
         stop.set()

@@ -1,4 +1,5 @@
 """Reference image check, stream health, skipped checks as recorded exceptions."""
+
 import numpy as np
 import pytest
 from _helpers.station_world import SWAP
@@ -28,10 +29,17 @@ def test_swapped_cameras_block_by_identity_and_by_reference(world):
 def test_a_camera_with_no_reference_blocks(world):
     from rplat.schema import DeviceBinding, StationSnapshot
 
-    bare = tuple(DeviceBinding(**{**d.model_dump(), "reference_image": None}) if d.role == "cam_wrist" else d
-                 for d in world.enrolled.devices)
-    snap = StationSnapshot(workspace_id=world.ws, station_id=world.station.id, version=9, devices=bare,
-                           calibrations=world.enrolled.calibrations)
+    bare = tuple(
+        DeviceBinding(**{**d.model_dump(), "reference_image": None}) if d.role == "cam_wrist" else d
+        for d in world.enrolled.devices
+    )
+    snap = StationSnapshot(
+        workspace_id=world.ws,
+        station_id=world.station.id,
+        version=9,
+        devices=bare,
+        calibrations=world.enrolled.calibrations,
+    )
     r = world.check(expected=snap)
     assert [(f.check, f.roles) for f in r.findings] == [("reference_image", ("cam_wrist",))]
     assert "no reference image" in r.findings[0].detail
@@ -74,8 +82,9 @@ class Frozen:
         if self.mode == "missing":
             del got[key]
         elif self.mode == "nan":
-            got["follower/joint_states"] = type(s)("follower/joint_states", s.capture_time_ns, s.receive_time_ns,
-                                                    np.full(6, np.nan))
+            got["follower/joint_states"] = type(s)(
+                "follower/joint_states", s.capture_time_ns, s.receive_time_ns, np.full(6, np.nan)
+            )
         elif self.mode == "shape":
             got[key] = type(s)(key, s.capture_time_ns, s.receive_time_ns, s.data[:5])
         elif self.mode == "stale":
@@ -86,8 +95,10 @@ class Frozen:
         return got
 
 
-@pytest.mark.parametrize("mode,words", [("missing", "no sample"), ("nan", "NaN"), ("shape", "shape"),
-                                         ("stale", "stale"), ("backwards", "do not advance")])
+@pytest.mark.parametrize(
+    "mode,words",
+    [("missing", "no sample"), ("nan", "NaN"), ("shape", "shape"), ("stale", "stale"), ("backwards", "do not advance")],
+)
 def test_a_broken_stream_blocks_and_names_its_role(world, mode, words):
     with world.live() as live:
         findings, _ = health.check_streams(Frozen(live.sensors, mode))
@@ -115,8 +126,10 @@ def test_no_enrollment_is_one_named_block(world):
 
 def test_a_skip_waives_the_finding_and_is_recorded_as_an_exception(world):
     wiring = SimWiring(cameras=SWAP)
-    skips = [health.Skip("identity", "cables are being re-run", MEMBER),
-             health.Skip("reference_image", "same", MEMBER, role="cam_front")]
+    skips = [
+        health.Skip("identity", "cables are being re-run", MEMBER),
+        health.Skip("reference_image", "same", MEMBER, role="cam_front"),
+    ]
     r = world.check(wiring, skips=skips)
     assert [(f.check, f.roles) for f in r.findings] == [("reference_image", ("cam_overhead",))]  # not waived
     assert len(r.waived) == 2

@@ -3,6 +3,7 @@
 A learned judge (a value model, a VLM) that was never checked against a person is refused by a comparison; the
 trivial rule detector beside it gets no pass either; a reference (a person, sim ground truth) is what they are
 checked against."""
+
 import pytest
 
 from rplat.data.index import Index

@@ -4,6 +4,7 @@ Each route module claims the commands its pages show in a ``CLI`` table (command
 every command ``rplat`` has (each leaf, and each group that runs on its own) and every route of the app, and fails
 on a command no page claims and no exception names, a claim of a page the app does not serve, an exception for a
 command that does not exist, and a command both claimed and excepted."""
+
 from __future__ import annotations
 
 import importlib
@@ -30,7 +31,7 @@ EXCEPTIONS = {
     "station check": "runs the checks at the station against its devices",
     "station restore": "writes calibration values to a device at the station (hardware)",
     "motion run": "drives the station's arm through System 0 on the station's machine (hardware); its session is on "
-                  "the sessions page",
+    "the sessions page",
     "checkpoint gc": "lists or deletes unreferenced checkpoint files in this home's blob store",
     "jobs targets": "lists this machine's configured compute targets and whether each can run here",
     "jobs sweep": "asks each compute provider, with this machine's keys, what still bills",

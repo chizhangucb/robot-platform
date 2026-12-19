@@ -4,6 +4,7 @@ The four reviewer repros come first, then the rest of the class: every numeric i
 reduction over errors refuses a non-finite one, empty evidence is refused, images keep their bit depth, and a gate
 result or verdict cannot hold a pass its own numbers contradict.
 """
+
 import json
 import struct
 import zlib
@@ -51,8 +52,12 @@ def _png(path, arr, colour, depth):
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
 
-    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, colour, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, depth, colour, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
     return str(path)
 
 
@@ -68,8 +73,10 @@ def cli(*args):
 
 def _through_contact(tmp_path, scene):
     assert cli("twin", "build", "sim6").exit_code == 0
-    for name, ev in (("geometry", {"reference": good_geom(scene, off=0), "tolerance": 0.001}),
-                     ("contact", {"predicted": [0] * 5, "observed": [0] * 5, "tolerance": 0.01})):
+    for name, ev in (
+        ("geometry", {"reference": good_geom(scene, off=0), "tolerance": 0.001}),
+        ("contact", {"predicted": [0] * 5, "observed": [0] * 5, "tolerance": 0.01}),
+    ):
         p = tmp_path / f"{name}.json"
         p.write_text(json.dumps(ev))
         assert cli("twin", "gate", "sim6", name, "-e", str(p)).exit_code == 0
@@ -141,8 +148,20 @@ def test_repro4_a_reference_rate_out_of_0_to_1_is_refused(sim6_scene, rate):
 
 def test_repro4_decide_refuses_a_nan_reference_rate(home):
     cli("twin", "build", "sim6")
-    r = cli("twin", "decide", "sim6", "reachability", "--task", "t", "--successes", "10", "--n", "10",
-            "--reference-rate", "nan")
+    r = cli(
+        "twin",
+        "decide",
+        "sim6",
+        "reachability",
+        "--task",
+        "t",
+        "--successes",
+        "10",
+        "--n",
+        "10",
+        "--reference-rate",
+        "nan",
+    )
     assert r.exit_code == 1 and "reference rate" in r.output
     assert cli("twin", "decide", "sim6", "reachability", "--reference-rate", "0.5").exit_code == 2  # no result to judge
 
@@ -150,21 +169,24 @@ def test_repro4_decide_refuses_a_nan_reference_rate(home):
 # ------------------------------------------------------------ scene values
 
 
-@pytest.mark.parametrize("key,value,why", [
-    ("geometry.ball.radius_m", -0.02, "above 0"),
-    ("geometry.ball.radius_m", 0, "above 0"),
-    ("physics.timestep_s", 0.0, "above 0"),
-    ("physics.ball.mass_kg", -1.0, "above 0"),
-    ("physics.ball.friction", [1.0, -0.1, 0.0], "0 or more"),
-    ("cameras.front.fovy_deg", 200.0, "between 0 and 180"),
-    ("geometry.joint.gripper.range_rad", [1.0, 0.5], "low below high"),
-    ("geometry.joint.gripper.range_rad", [0.5], "low below high"),
-    ("geometry.table.pos_m", [], "at least one number"),
-    ("geometry.table.pos_m", [0.1, NAN, 0.0], "finite"),
-    ("geometry.ball.radius_m", 10 ** 400, "finite"),
-    ("geometry.ball.radius_m", True, "int or a float"),
-    ("physics.gravity_mps2", "down", "int or a float"),
-])
+@pytest.mark.parametrize(
+    "key,value,why",
+    [
+        ("geometry.ball.radius_m", -0.02, "above 0"),
+        ("geometry.ball.radius_m", 0, "above 0"),
+        ("physics.timestep_s", 0.0, "above 0"),
+        ("physics.ball.mass_kg", -1.0, "above 0"),
+        ("physics.ball.friction", [1.0, -0.1, 0.0], "0 or more"),
+        ("cameras.front.fovy_deg", 200.0, "between 0 and 180"),
+        ("geometry.joint.gripper.range_rad", [1.0, 0.5], "low below high"),
+        ("geometry.joint.gripper.range_rad", [0.5], "low below high"),
+        ("geometry.table.pos_m", [], "at least one number"),
+        ("geometry.table.pos_m", [0.1, NAN, 0.0], "finite"),
+        ("geometry.ball.radius_m", 10**400, "finite"),
+        ("geometry.ball.radius_m", True, "int or a float"),
+        ("physics.gravity_mps2", "down", "int or a float"),
+    ],
+)
 def test_a_scene_value_out_of_range_or_not_a_number_is_refused(sim6_scene, key, value, why):
     with pytest.raises(SceneError, match=why):
         sim6_scene.with_value(key, value, "measured", "x")
@@ -182,8 +204,12 @@ def test_visual_values_may_be_text_and_keys_must_be_text():
 def test_geometry_measurements_are_checked_like_scene_values(sim6_scene):
     l2 = upgrade(sim6_scene, "L2")
     ref = good_geom(l2, off=0)
-    for key, bad in (("geometry.ball.radius_m", "NaN"), ("geometry.ball.radius_m", -0.02),
-                     ("geometry.table.pos_m", [0.1, 0.1]), ("geometry.ball.radius_m", None)):
+    for key, bad in (
+        ("geometry.ball.radius_m", "NaN"),
+        ("geometry.ball.radius_m", -0.02),
+        ("geometry.table.pos_m", [0.1, 0.1]),
+        ("geometry.ball.radius_m", None),
+    ):
         with pytest.raises(GateError):
             gates.geometry_gate(l2, {**ref, key: bad}, 0.001)
     with pytest.raises(GateError, match="geometry values only"):
@@ -202,8 +228,13 @@ def test_the_contact_gate_cannot_be_given_a_lower_sample_floor(sim6_scene):
 
 
 def test_contact_evidence_is_flat_finite_numbers(sim6_scene):
-    for p, o in ((["NaN"] * 5, [0.0] * 5), ([True] * 5, [True] * 5), ([], []),
-                 ([[1, 2, 3], [4, 5, 6]], [[1, 4], [2, 5], [3, 6]]), ([1e200] * 5, [-1e200] * 5)):
+    for p, o in (
+        (["NaN"] * 5, [0.0] * 5),
+        ([True] * 5, [True] * 5),
+        ([], []),
+        ([[1, 2, 3], [4, 5, 6]], [[1, 4], [2, 5], [3, 6]]),
+        ([1e200] * 5, [-1e200] * 5),
+    ):
         with pytest.raises(GateError):
             gates.contact_gate(sim6_scene, p, o, 0.01)
 
@@ -245,15 +276,37 @@ def test_the_image_gate_needs_a_required_view():
 
 def test_a_gate_result_cannot_claim_a_pass_its_numbers_contradict(sim6_scene):
     d = sim6_scene.digest()
-    ok = dict(gate="geometry", scene_digest=d, passed=True, metric="max abs error", value=0.0, tolerance=0.001, n=1,
-              detail={"errors": {"geometry.ball.radius_m": 0.0}, "missing": [], "uncovered": []})
+    ok = dict(
+        gate="geometry",
+        scene_digest=d,
+        passed=True,
+        metric="max abs error",
+        value=0.0,
+        tolerance=0.001,
+        n=1,
+        detail={"errors": {"geometry.ball.radius_m": 0.0}, "missing": [], "uncovered": []},
+    )
     GateResult(**ok)
-    contact = dict(gate="contact", metric="rms residual", tolerance=0.01, n=3,
-                   detail={"min_samples": 5, "enough_samples": True})
-    for bad in (dict(value=NAN), dict(value=INF), dict(value=-1.0), dict(value=0.5), dict(tolerance=1.0),
-                dict(tolerance=NAN), dict(n=0), dict(n=True), dict(passed="false"), dict(passed=1),
-                dict(gate="vibes"), dict(scene_digest="abc"), dict(metric="m"),
-                dict(detail={"errors": {}, "missing": ["geometry.x"], "uncovered": []}), contact):
+    contact = dict(
+        gate="contact", metric="rms residual", tolerance=0.01, n=3, detail={"min_samples": 5, "enough_samples": True}
+    )
+    for bad in (
+        dict(value=NAN),
+        dict(value=INF),
+        dict(value=-1.0),
+        dict(value=0.5),
+        dict(tolerance=1.0),
+        dict(tolerance=NAN),
+        dict(n=0),
+        dict(n=True),
+        dict(passed="false"),
+        dict(passed=1),
+        dict(gate="vibes"),
+        dict(scene_digest="abc"),
+        dict(metric="m"),
+        dict(detail={"errors": {}, "missing": ["geometry.x"], "uncovered": []}),
+        contact,
+    ):
         with pytest.raises(GateError):
             GateResult(**{**ok, **bad})
     with pytest.raises(GateError, match="only a GateResult"):
@@ -270,8 +323,14 @@ def _l2_record(sim6_scene):
 def test_a_gate_record_whose_numbers_do_not_support_its_pass_is_refused(sim6_scene):
     l2, rec = _l2_record(sim6_scene)
     assert fid.assess(l2, TwinState.from_json(json.dumps(rec))).level == "L2"
-    edits = [("passed", "false"), ("value", 0.5), ("tolerance", 5.0), ("n", 0), ("gate", "contact"),
-             ("scene_digest", "0" * 64)]
+    edits = [
+        ("passed", "false"),
+        ("value", 0.5),
+        ("tolerance", 5.0),
+        ("n", 0),
+        ("gate", "contact"),
+        ("scene_digest", "0" * 64),
+    ]
     for field, value in edits:
         bad = json.loads(json.dumps(rec))
         bad["results"]["geometry"]["result"][field] = value
@@ -343,11 +402,28 @@ def test_a_verdict_names_its_task_and_hardness_is_a_bool(sim6_scene):
 
 def test_a_sim_verdict_cannot_be_built_above_its_level_or_with_flags(sim6_scene):
     d = sim6_scene.digest()
-    base = dict(decision="contact_outcome", required_level="L2", twin_id=None, twin_of="sim6", twin_level="L2",
-                scene_digest=d, gates_passed=("geometry", "contact"), task="t", successes=5, n=10)
+    base = dict(
+        decision="contact_outcome",
+        required_level="L2",
+        twin_id=None,
+        twin_of="sim6",
+        twin_level="L2",
+        scene_digest=d,
+        gates_passed=("geometry", "contact"),
+        task="t",
+        successes=5,
+        n=10,
+    )
     assert fid.SimVerdict(**base).accepted
-    for bad in (dict(twin_level="L1"), dict(required_level="L1"), dict(twin_level="L9"), dict(decision="promotion"),
-                dict(successes=11), dict(n=0), dict(task="")):
+    for bad in (
+        dict(twin_level="L1"),
+        dict(required_level="L1"),
+        dict(twin_level="L9"),
+        dict(decision="promotion"),
+        dict(successes=11),
+        dict(n=0),
+        dict(task=""),
+    ):
         with pytest.raises(fid.VerdictRefused):
             fid.SimVerdict(**{**base, **bad})
     with pytest.raises(fid.VerdictRefused, match="do not match"):  # 5/10 raises no flag: stored ones are refused

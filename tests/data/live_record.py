@@ -7,6 +7,7 @@ A scripted policy drives the kinematic arm through System 0 on sim time, 30 Hz, 
 draws the arm's first two joints as a moving box, JPEG encoded, so the image stream visibly follows the joint plots.
 Not a test: pytest does not collect it (``test_live_record.py`` runs a short version).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -72,23 +73,37 @@ def record(path: Path, seconds: float = 30.0, episode_s: float = 10.0) -> dict:
     robot.connect()
     eq = robot.equipment()
     limits = SafetyLimits.from_equipment(eq, watchdog_s=0.5, max_step=0.1, max_speed=1.0)
-    policy = slots.create("policy", "scripted", arm=ARM, joints=JOINTS, waypoints=WAYPOINTS, speed=0.5,
-                          horizon=HORIZON, dt=DT)
+    policy = slots.create(
+        "policy", "scripted", arm=ARM, joints=JOINTS, waypoints=WAYPOINTS, speed=0.5, horizon=HORIZON, dt=DT
+    )
     policy.load(None)
     spec = policy.action_spec()
     arm_idx = [i for i, n in enumerate(eq.joint_order) if n.split("/", 1)[0] == ARM]
     cols = [spec.names.index(n) for n in eq.joint_order]
 
-    meta = SessionMeta(session_id=new_id("ses"), workspace_id=new_id("ws"), station_id=new_id("sta"),
-                       snapshot_id=new_id("snap"), snapshot_digest="0" * 64, mode="sim", planner_adapter="none",
-                       started_at_ns=now())
+    meta = SessionMeta(
+        session_id=new_id("ses"),
+        workspace_id=new_id("ws"),
+        station_id=new_id("sta"),
+        snapshot_id=new_id("snap"),
+        snapshot_digest="0" * 64,
+        mode="sim",
+        planner_adapter="none",
+        started_at_ns=now(),
+    )
     w = SessionWriter(path, meta, clock_ns=now)
     w.add_arm(ARM, JOINTS, HZ)
     w.add_camera(CAM, HZ)
     w.add_policy()
     w.event("clock_sync", {"offset_ns": offset_ns})
-    s0 = System0(robot, limits, station_id=meta.station_id, workspace_id=meta.workspace_id,
-                 session_id=meta.session_id, clock_ns=clock)
+    s0 = System0(
+        robot,
+        limits,
+        station_id=meta.station_id,
+        workspace_id=meta.workspace_id,
+        session_id=meta.session_id,
+        clock_ns=clock,
+    )
     episodes = max(1, round(seconds / episode_s))
     step_index, per_episode = 0, round(seconds / episodes * HZ)
     t_wall = time.perf_counter()
@@ -110,19 +125,34 @@ def record(path: Path, seconds: float = 30.0, episode_s: float = 10.0) -> dict:
                     t_req = now()
                     chunk = policy.infer(PolicyInput(observations={policy.state_key: q}, time_ns=t_obs))
                     call = new_id("pc")
-                    w.chunk(now(), policy_call_id=call, checkpoint_id=new_id("ck"), names=list(chunk.names),
-                            horizon=chunk.horizon, dt=chunk.dt,
-                            data=np.asarray([chunk.row(i) for i in range(chunk.horizon)]).ravel().tolist(),
-                            request_ns=t_req, obs_capture_ns=t_obs,
-                            observations=[(f"/arm/{ARM}/joint_states", t_obs, js)])
+                    w.chunk(
+                        now(),
+                        policy_call_id=call,
+                        checkpoint_id=new_id("ck"),
+                        names=list(chunk.names),
+                        horizon=chunk.horizon,
+                        dt=chunk.dt,
+                        data=np.asarray([chunk.row(i) for i in range(chunk.horizon)]).ravel().tolist(),
+                        request_ns=t_req,
+                        obs_capture_ns=t_obs,
+                        observations=[(f"/arm/{ARM}/joint_states", t_obs, js)],
+                    )
                     offset = 0
                 t_cmd = now()
                 step = s0.command(np.asarray(chunk.row(offset))[cols])
                 w.action_commanded(ARM, t_cmd, step.commanded[arm_idx].tolist())
                 w.action_applied(ARM, step.t_ns + offset_ns, step.applied[arm_idx].tolist())
-                w.control_step(ARM, t_cmd, step_index, control_source="policy", takeover_phase="autonomous",
-                               policy_call_id=call, chunk_offset=offset, flags=["clamped"] if step.clamped else [],
-                               applied_time_ns=step.t_ns + offset_ns)
+                w.control_step(
+                    ARM,
+                    t_cmd,
+                    step_index,
+                    control_source="policy",
+                    takeover_phase="autonomous",
+                    policy_call_id=call,
+                    chunk_offset=offset,
+                    flags=["clamped"] if step.clamped else [],
+                    applied_time_ns=step.t_ns + offset_ns,
+                )
                 step_index += 1
                 offset += 1
             w.end_episode(t_ns=now())
@@ -132,8 +162,14 @@ def record(path: Path, seconds: float = 30.0, episode_s: float = 10.0) -> dict:
             w.image(CAM, now(), synthetic_frame(q, step_index))
     w.close()
     reset_stations()
-    return {"session_id": meta.session_id, "path": str(path), "steps": step_index, "episodes": episodes,
-            "wall_s": time.perf_counter() - t_wall, "rplat": rplat.__version__}
+    return {
+        "session_id": meta.session_id,
+        "path": str(path),
+        "steps": step_index,
+        "episodes": episodes,
+        "wall_s": time.perf_counter() - t_wall,
+        "rplat": rplat.__version__,
+    }
 
 
 if __name__ == "__main__":

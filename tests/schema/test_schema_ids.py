@@ -1,4 +1,5 @@
 """Ids per ADR 0009: type prefix, underscore, 16 lowercase Crockford base32 characters."""
+
 import re
 
 import pytest
@@ -38,11 +39,28 @@ def test_prefix_table_is_2_to_4_lowercase_letters_never_reused():
 
 def test_prefix_table_has_adr_starting_prefixes_including_norm_stats():
     adr = {
-        "workspace": "ws", "member": "mem", "site": "site", "station": "sta", "station_snapshot": "snap",
-        "template": "tpl", "task": "task", "session": "ses", "episode": "ep", "dataset_revision": "ds",
-        "checkpoint": "ck", "norm_stats": "ns", "training_job": "job", "policy_call": "pc", "trial_plan": "tp",
-        "trial": "tr", "comparison": "cmp", "promotion": "pro", "round": "rnd", "rollout": "ro",
-        "experiment": "exp", "event": "ev",
+        "workspace": "ws",
+        "member": "mem",
+        "site": "site",
+        "station": "sta",
+        "station_snapshot": "snap",
+        "template": "tpl",
+        "task": "task",
+        "session": "ses",
+        "episode": "ep",
+        "dataset_revision": "ds",
+        "checkpoint": "ck",
+        "norm_stats": "ns",
+        "training_job": "job",
+        "policy_call": "pc",
+        "trial_plan": "tp",
+        "trial": "tr",
+        "comparison": "cmp",
+        "promotion": "pro",
+        "round": "rnd",
+        "rollout": "ro",
+        "experiment": "exp",
+        "event": "ev",
     }
     for kind, prefix in adr.items():
         assert PREFIXES[kind] == prefix
@@ -109,6 +127,7 @@ def test_schema_module_exports_id_helpers():
 
 def test_any_id_field_refuses_an_unknown_prefix():
     from rplat.schema import Derivation
+
     ws = new_id("ws")
     with pytest.raises(ValidationError):
         Derivation(workspace_id=ws, operation="trim", source_ids=["zz_" + "0" * 16], output_id=new_id("ds"))
@@ -139,6 +158,7 @@ def test_derived_id_parts_refuse_nul_and_bad_sequences():
 
 def test_events_from_a_raw_file_carry_topic_and_sequence_and_the_derived_id():
     from rplat.schema import Event
+
     ws, s = new_id("ws"), new_id("ses")
     e = Event(workspace_id=ws, type="episode_start", session_id=s, topic="/session/events", sequence=4)
     assert e.id == event_id(s, "/session/events", 4)

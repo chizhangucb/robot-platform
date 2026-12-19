@@ -1,5 +1,6 @@
 """The SO-101 adapters under System 0: a real-flagged arm refuses motion with no start token, and a lost bus, a
 timeout or a garbled packet stops through System 0 (latched, torque left on, nothing more sent)."""
+
 import numpy as np
 import pytest
 from b13_kit import BenchLeader, BenchSO101, limits, token
@@ -127,4 +128,3 @@ def test_a_leader_bus_fault_during_auto_sync_stops_the_station_through_system_0(
     with pytest.raises(StopLatched):
         s0.command(np.zeros(6))
     assert len(bus.log) == sent and arm.torque == "on"  # the follower holds, torque on
-

@@ -1,4 +1,5 @@
 """A11 commands: ladder, recipe, preflight, queue, ledger, advise, promote, promotion."""
+
 from __future__ import annotations
 
 import json
@@ -156,8 +157,9 @@ def test_promote_check_and_history(cli, tmp_path):
     r = cli("promotion", "check", "--station", "sim6", "--member", pr.member, code=2)
     assert "no improve settings file" in r.output
     s = settings(tmp_path, "regression: {metric: success_rate, max_drop: 0.5, pairs: 1, episode_s: 0.5}\n")
-    r = CliRunner().invoke(build_app(), ["promotion", "check", "--station", "sim6", "--member", pr.member,
-                                         "--settings", str(s), "--json"])
+    r = CliRunner().invoke(
+        build_app(), ["promotion", "check", "--station", "sim6", "--member", pr.member, "--settings", str(s), "--json"]
+    )
     assert r.exit_code in (0, 3), r.output  # 0 passed, 3 regressed and restored: one real trial pair decides
     out = json.loads(r.stdout)
     assert out["status"] in ("passed", "regressed") and "load average" in out["load_before"]
@@ -168,12 +170,12 @@ def test_promote_check_and_history(cli, tmp_path):
 
 def test_promote_refuses_an_unknown_station_and_a_mismatched_config(cli, tmp_path):
     pr = cli.pr
-    assert "unknown station" in cli("promote", pr.good, "--station", "so101", "--member", pr.member,
-                                    code=2).output
+    assert "unknown station" in cli("promote", pr.good, "--station", "so101", "--member", pr.member, code=2).output
     c = tmp_path / "st.yaml"
     c.write_text("station: sim7\n")
-    r = CliRunner().invoke(build_app(), ["promote", pr.good, "--station", "sim6", "--member", pr.member,
-                                         "--config", str(c)])
+    r = CliRunner().invoke(
+        build_app(), ["promote", pr.good, "--station", "sim6", "--member", pr.member, "--config", str(c)]
+    )
     assert r.exit_code == 2 and cli.p.meta.find(Promotion) == []
 
 

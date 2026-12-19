@@ -44,8 +44,12 @@ _KEY = pytest.StashKey[list]()
 
 
 def pytest_addoption(parser):
-    parser.addoption(FRESH_OPTION, action="store_true", default=False,
-                     help="CI's fresh-runner retry: refuse to run any test that carries no timing perf retry mark")
+    parser.addoption(
+        FRESH_OPTION,
+        action="store_true",
+        default=False,
+        help="CI's fresh-runner retry: refuse to run any test that carries no timing perf retry mark",
+    )
 
 
 def unmarked(items) -> list[str]:
@@ -61,17 +65,23 @@ def pytest_collection_finish(session):
         pytest.exit(f"{FRESH_OPTION}: no test selected", returncode=pytest.ExitCode.USAGE_ERROR)
     bad = unmarked(session.items)
     if bad:
-        pytest.exit(f"{FRESH_OPTION}: only {' or '.join(MARKS)} tests may be retried, not: {', '.join(bad)}",
-                    returncode=pytest.ExitCode.USAGE_ERROR)
+        pytest.exit(
+            f"{FRESH_OPTION}: only {' or '.join(MARKS)} tests may be retried, not: {', '.join(bad)}",
+            returncode=pytest.ExitCode.USAGE_ERROR,
+        )
 
 
 def pytest_configure(config):
     config.addinivalue_line(
-        "markers", f"{LOOP_MARK}: asserts control loop lateness against its limit; on CI a failure is run once more "
-                   "in a fresh process (tests/perf_retry.py)")
+        "markers",
+        f"{LOOP_MARK}: asserts control loop lateness against its limit; on CI a failure is run once more "
+        "in a fresh process (tests/perf_retry.py)",
+    )
     config.addinivalue_line(
-        "markers", f"{STOP_MARK}: asserts a latency limit that protects a control tick or a stop; on CI a failure is "
-                   "run once more in a fresh process (tests/perf_retry.py)")
+        "markers",
+        f"{STOP_MARK}: asserts a latency limit that protects a control tick or a stop; on CI a failure is "
+        "run once more in a fresh process (tests/perf_retry.py)",
+    )
     config.stash[_KEY] = []
 
 
@@ -116,8 +126,19 @@ def run_again(nodeid: str, rootdir) -> tuple[bool, str]:
     env = {**os.environ, CHILD_ENV: "1"}
     with tempfile.TemporaryDirectory(prefix="timing-perf-retry-") as d:
         junit = Path(d) / "retry.xml"
-        cmd = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-s", "-q", "-W", "ignore",
-               f"--junitxml={junit}", nodeid]
+        cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-s",
+            "-q",
+            "-W",
+            "ignore",
+            f"--junitxml={junit}",
+            nodeid,
+        ]
         try:
             r = subprocess.run(cmd, cwd=str(rootdir), env=env, capture_output=True, timeout=RETRY_TIMEOUT_S)
         except subprocess.TimeoutExpired as e:
@@ -137,8 +158,10 @@ def pytest_runtest_makereport(item, call):
     first = f"{rep.capstdout.strip()}\n{why}"
     slow = slow_runner()
     if slow is not None:
-        text = (f"{item.nodeid}: not retried on this runner, it calibrated slow ({slow}); the fresh-runner retry "
-                f"job runs it once more\n-- attempt 1 (failed) --\n{first}")
+        text = (
+            f"{item.nodeid}: not retried on this runner, it calibrated slow ({slow}); the fresh-runner retry "
+            f"job runs it once more\n-- attempt 1 (failed) --\n{first}"
+        )
         item.config.stash[_KEY].append(text)
         rep.sections.append(("timing perf retry", text))
         return

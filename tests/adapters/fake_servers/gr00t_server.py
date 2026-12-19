@@ -15,6 +15,7 @@ Faults for tests (``fault``, applied to get_action call number ``fault_at`` or t
 two parts). ``fault_sent`` is the monotonic time the faulty reply went out (for ``stall``, when it started holding).
 ``profile=False`` serves GR00T as shipped: no ``rplat_info``, no echo.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -54,9 +55,18 @@ class FakeGr00tServer:
 
     FAKE = True
 
-    def __init__(self, policy: Any, keys: Mapping[str, str], action_keys: Sequence[Sequence[Any]], *,
-                 address: str = "ipc", artifact_sha256: str | None = None,
-                 server_version: str | None = SERVER_VERSION, profile: bool = True, encoding: str = "nd"):
+    def __init__(
+        self,
+        policy: Any,
+        keys: Mapping[str, str],
+        action_keys: Sequence[Sequence[Any]],
+        *,
+        address: str = "ipc",
+        artifact_sha256: str | None = None,
+        server_version: str | None = SERVER_VERSION,
+        profile: bool = True,
+        encoding: str = "nd",
+    ):
         self.policy = policy
         self.keys = dict(keys)
         self.action_keys = [(str(k), int(w)) for k, w in action_keys]
@@ -111,10 +121,13 @@ class FakeGr00tServer:
             steps = 1 if mod == "language" else p.history
             e = mods.setdefault(mod, {"modality_keys": [], "delta_indices": list(range(1 - steps, 1))})
             e["modality_keys"].append(name)
-        mods["action"] = {"modality_keys": [k for k, _ in self.action_keys],
-                          "delta_indices": list(range(self.policy.horizon))}
-        return {m: {"__ModalityConfig__": True, "as_json": dict(e, sin_cos_embedding_keys=None)}
-                for m, e in mods.items()}
+        mods["action"] = {
+            "modality_keys": [k for k, _ in self.action_keys],
+            "delta_indices": list(range(self.policy.horizon)),
+        }
+        return {
+            m: {"__ModalityConfig__": True, "as_json": dict(e, sin_cos_embedding_keys=None)} for m, e in mods.items()
+        }
 
     def _input(self, observation: dict) -> PolicyInput:
         back = {v: k for k, v in self.keys.items()}
@@ -135,7 +148,7 @@ class FakeGr00tServer:
         rows = np.asarray(chunk.data, dtype=np.float32).reshape(chunk.horizon, len(chunk.names))
         action, col = {}, 0
         for k, w in self.action_keys:
-            action[k] = rows[None, :, col:col + w].copy()
+            action[k] = rows[None, :, col : col + w].copy()
             col += w
         first = self.action_keys[0][0]
         if fault == "huge":
@@ -286,8 +299,11 @@ def main(argv: list[str] | None = None) -> int:
     server.url = f"ipc://{a.socket}"
     server.fault, server.fault_at = a.fault, a.fault_at
     signal.signal(signal.SIGTERM, lambda *_: server.closing.set())
-    print(f"fake gr00t server {server.url} identity {server.identity} encoding {a.encoding} fault {a.fault} at "
-          f"{a.fault_at}", flush=True)
+    print(
+        f"fake gr00t server {server.url} identity {server.identity} encoding {a.encoding} fault {a.fault} at "
+        f"{a.fault_at}",
+        flush=True,
+    )
     server._thread = threading.Thread(target=server._serve, daemon=True)
     server._thread.start()
     with contextlib.suppress(KeyboardInterrupt):
@@ -296,8 +312,11 @@ def main(argv: list[str] | None = None) -> int:
     server.close()
     with contextlib.suppress(OSError):
         os.unlink(a.socket)
-    print(f"fake gr00t server done: {server.calls} get_action calls, {server.resets} resets, fault sent at "
-          f"{server.fault_sent}", flush=True)
+    print(
+        f"fake gr00t server done: {server.calls} get_action calls, {server.resets} resets, fault sent at "
+        f"{server.fault_sent}",
+        flush=True,
+    )
     return 0
 
 

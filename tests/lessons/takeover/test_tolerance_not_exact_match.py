@@ -1,4 +1,5 @@
 """Lesson (takeover): the leader matches the follower within a tolerance, never by exact equality."""
+
 import pytest
 from takeover_kit import ScriptedOperator, rig
 

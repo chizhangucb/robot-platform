@@ -8,6 +8,7 @@
    taken for the import's own: it is read from the staged file before the move.
 4. The file a sweep moved aside was deleted without a second look: it is held under a name nobody else knows and
    checked again right before the delete."""
+
 from __future__ import annotations
 
 import os
@@ -37,8 +38,17 @@ def test_1_a_refusal_names_what_opening_the_index_finished(home):  # noqa: F811
     path.unlink()
     draft = raw / ".staging-draft.mcap"
     capture(draft)
-    write_run(home / "index", Run(run_id="ab" * 16, state="staged", session_id="ses_aaaaaaaaaaaaaaaa",
-                                  draft=str(draft), final=str(raw / "never.mcap"), derivation_id="drv_x"))
+    write_run(
+        home / "index",
+        Run(
+            run_id="ab" * 16,
+            state="staged",
+            session_id="ses_aaaaaaaaaaaaaaaa",
+            draft=str(draft),
+            final=str(raw / "never.mcap"),
+            derivation_id="drv_x",
+        ),
+    )
     code, out = run("index", "rebuild")
     assert code == 2 and "Nothing changed" not in out and "The index was not rebuilt" in out, out
     assert f"generate run {'ab' * 16}" in out, out

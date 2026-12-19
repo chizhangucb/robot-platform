@@ -1,4 +1,5 @@
 """ssh: the remote scripts run for real through a loopback runner (sh on this machine instead of ssh to a box)."""
+
 from __future__ import annotations
 
 import os
@@ -56,10 +57,12 @@ def test_a_job_runs_resumes_and_mirrors(tmp_path):
     seed = tmp_path / "seed"
     seed.mkdir()
     (seed / "step-1.ckpt").write_text("one")
-    code = ("import os\nd=os.environ['RPLAT_CHECKPOINT_DIR']\nprint('seed', sorted(os.listdir(d)))\n"
-            "open(os.path.join(d,'.t'),'w').write('two')\n"
-            "os.replace(os.path.join(d,'.t'), os.path.join(d,'step-2.ckpt'))\n"
-            "print('k', os.environ['K'])\n")
+    code = (
+        "import os\nd=os.environ['RPLAT_CHECKPOINT_DIR']\nprint('seed', sorted(os.listdir(d)))\n"
+        "open(os.path.join(d,'.t'),'w').write('two')\n"
+        "os.replace(os.path.join(d,'.t'), os.path.join(d,'step-2.ckpt'))\n"
+        "print('k', os.environ['K'])\n"
+    )
     jid = c.submit_resumable(job([sys.executable, "-c", code], env={"K": "v"}), seed)
     st = c.wait(jid, timeout=20)
     assert st.state == "succeeded" and st.cost_usd == 0
@@ -95,7 +98,7 @@ def test_a_supervisor_that_ends_between_two_checks_is_not_called_lost(tmp_path):
     (d / "exit.json").unlink()
 
     def racing(script, stdin=b""):
-        shim = "kill() { echo '{\"rc\": 1, \"why\": \"exited\"}' > exit.json; return 1; }\n"
+        shim = 'kill() { echo \'{"rc": 1, "why": "exited"}\' > exit.json; return 1; }\n'
         return loop(shim + script, stdin)
 
     late = SSHCompute(host="box", base=str(tmp_path / "box"), run=racing)
@@ -155,8 +158,10 @@ def test_a_command_that_makes_its_own_session_is_still_stopped_and_tracked(tmp_p
     c = box(tmp_path)
     d = tmp_path / "box"
     out = tmp_path / "escaped"
-    code = ("import os, pathlib, time\nos.setsid()\npathlib.Path(os.environ['OUT']).write_text(str(os.getpid()))\n"
-            "time.sleep(60)\n")
+    code = (
+        "import os, pathlib, time\nos.setsid()\npathlib.Path(os.environ['OUT']).write_text(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
     jid = c.submit(job([sys.executable, "-c", code], env={"OUT": str(out)}))
     sup, _ = _started(d / jid)
     end = time.monotonic() + 20
@@ -260,7 +265,7 @@ def _pause_supervisor(after: str, hook: str) -> str:
         j += 1
     if lines[j].rstrip().endswith(":"):  # it opens a block: the hook is the block's first statement
         indent = lines[j + 1][: len(lines[j + 1]) - len(lines[j + 1].lstrip())]
-    return "\n".join(lines[: j + 1] + [indent + x for x in hook.split("\n")] + lines[j + 1:])
+    return "\n".join(lines[: j + 1] + [indent + x for x in hook.split("\n")] + lines[j + 1 :])
 
 
 def _killed_at(tmp_path, monkeypatch, after, hook):
@@ -307,8 +312,7 @@ def _gone(pid):
 def test_a_supervisor_killed_right_after_it_started_the_command_leaves_it_findable(tmp_path, monkeypatch):
     """Codex probe ssh_startup_gap: killed between creating the command and writing the pid files, the supervisor
     left the command running, reported stopped and dropped, and terminate could not find its process group."""
-    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getpid(), child.pid))\n'
-            "time.sleep(30)")
+    hook = 'open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getpid(), child.pid))\ntime.sleep(30)'
     c, jid, child = _killed_at(tmp_path, monkeypatch, "child = subprocess.Popen(", hook)
     try:
         os.kill(child, 0)  # the command runs on
@@ -327,8 +331,7 @@ def test_a_supervisor_killed_right_after_it_started_the_command_leaves_it_findab
 def test_a_supervisor_killed_while_the_command_starts_is_never_called_lost(tmp_path, monkeypatch):
     """The narrowest gap: the command's process exists (forked) and has not yet written child.pid. It is starting,
     not lost; a stop finds it in the supervisor's process group, and a command that sees the cancel never runs."""
-    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\n'
-            "time.sleep(2)")
+    hook = 'open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\ntime.sleep(2)'
     c, jid, child = _killed_at(tmp_path, monkeypatch, "def named():", hook)
     try:
         st = c.status(jid)
@@ -360,8 +363,7 @@ def test_a_command_slow_to_start_is_never_called_stopped_however_long_it_takes(t
     child.pid for longer than the 10 s starting window; status said failed and dropped, then the command started
     beside the retry. Time is no proof: the command's process is found in the supervisor's process group however
     long it takes. (The old window is aged here instead of waited out.)"""
-    hook = ('open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\n'
-            "time.sleep(30)")
+    hook = 'open(os.path.join(d, "probe-ready"), "w").write("%d %d" % (os.getppid(), os.getpid()))\ntime.sleep(30)'
     c, jid, child = _killed_at(tmp_path, monkeypatch, "def named():", hook)
     d = tmp_path / "box" / jid
     try:
@@ -415,7 +417,7 @@ def test_a_job_being_launched_is_never_listed_stopped(tmp_path):
 def test_checkpoints_are_pulled_by_a_process_that_did_not_start_the_job(tmp_path):
     """A sweep in a new process pulls a dead runner's checkpoints before it stops the command."""
     c = box(tmp_path)
-    jid = c.submit(job(["sh", "-c", 'echo w > checkpoints/c.pt; sleep 20']))
+    jid = c.submit(job(["sh", "-c", "echo w > checkpoints/c.pt; sleep 20"]))
     try:
         for _ in range(100):
             if (tmp_path / "box" / jid / "checkpoints" / "c.pt").exists():
@@ -484,11 +486,13 @@ def test_a_sweep_stops_an_orphaned_ssh_job_before_its_last_pull(tmp_path):
 
     from rplat.improve import jobs
 
-    writer = ("import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
-              "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
-              "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
-              "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.json'), sys.exit(0)))\n"
-              "i = 0\nwhile True:\n    i += 1\n    save('step-%06d.json' % i)\n    time.sleep(0.05)\n")
+    writer = (
+        "import os, signal, sys, time\nd = os.environ['RPLAT_CHECKPOINT_DIR']\n"
+        "def save(n):\n    open(os.path.join(d, '.t'), 'w').write(n)\n"
+        "    os.replace(os.path.join(d, '.t'), os.path.join(d, n))\n"
+        "signal.signal(signal.SIGTERM, lambda *a: (save('on-term.json'), sys.exit(0)))\n"
+        "i = 0\nwhile True:\n    i += 1\n    save('step-%06d.json' % i)\n    time.sleep(0.05)\n"
+    )
     c = box(tmp_path)
     jid = c.submit(job([sys.executable, "-c", writer], seconds=60.0))
     ck = tmp_path / "box" / jid / "checkpoints"
@@ -496,12 +500,39 @@ def test_a_sweep_stops_an_orphaned_ssh_job_before_its_last_pull(tmp_path):
     while len(list(ck.glob("step-*"))) < 5 and time.monotonic() < end:
         time.sleep(0.05)
     p, run_id = home(tmp_path), "job_0000000000000077"
-    jobs.append(p.meta, WS, run_id, "run", target="box", adapter="ssh", name="x", command=["w"], command_digest="d",
-                gpu=None, max_seconds=60.0, max_attempts=1, mirror=True, paid=False, member_id=MEM, env_keys=[])
+    jobs.append(
+        p.meta,
+        WS,
+        run_id,
+        "run",
+        target="box",
+        adapter="ssh",
+        name="x",
+        command=["w"],
+        command_digest="d",
+        gpu=None,
+        max_seconds=60.0,
+        max_attempts=1,
+        mirror=True,
+        paid=False,
+        member_id=MEM,
+        env_keys=[],
+    )
     jobs.append(p.meta, WS, run_id, "claim", attempt=1, runner=dead_runner())
-    jobs.append(p.meta, WS, run_id, "attempt", attempt=1, job_id=jid, estimate_id="cost_0000000000000001",
-                max_cost_usd="0.00", max_seconds=60.0, submitted_at=time.time(), started_at=time.time(),
-                resumed_from={})
+    jobs.append(
+        p.meta,
+        WS,
+        run_id,
+        "attempt",
+        attempt=1,
+        job_id=jid,
+        estimate_id="cost_0000000000000001",
+        max_cost_usd="0.00",
+        max_seconds=60.0,
+        submitted_at=time.time(),
+        started_at=time.time(),
+        resumed_from={},
+    )
     try:
         rep = jobs.sweep(p, "box", adapter=box(tmp_path), workspace_id=WS, terminate=True, teardown_s=2)
         j = jobs.journal(p.meta, WS, run_id)
@@ -525,9 +556,20 @@ def test_a_run_whose_submit_answer_is_lost_follows_the_job_and_never_runs_a_seco
 
     p = home(tmp_path)
     c = SSHCompute(host="box", base=str(tmp_path / "box"), run=answer_lost)
-    r = jobs.run_job(p, target="box", name="fit", command=["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/c.pt"'],
-                     max_seconds=30, workspace_id=WS, member_id=MEM, policy=policy(), adapter=c, poll_s=0.05,
-                     mirror_every_s=0.05, teardown_s=2.0)
+    r = jobs.run_job(
+        p,
+        target="box",
+        name="fit",
+        command=["sh", "-c", 'echo w > "$RPLAT_CHECKPOINT_DIR/c.pt"'],
+        max_seconds=30,
+        workspace_id=WS,
+        member_id=MEM,
+        policy=policy(),
+        adapter=c,
+        poll_s=0.05,
+        mirror_every_s=0.05,
+        teardown_s=2.0,
+    )
     launched = sorted(x.name for x in (tmp_path / "box").glob("ssh-*"))
     assert r.state == "succeeded" and [a.job_id for a in r.attempts] == launched, (r.reason, launched)
     assert "c.pt" in jobs.journal(p.meta, WS, r.run_id).mirror()
@@ -566,6 +608,7 @@ def test_a_status_read_while_the_launch_is_under_way_never_marks_it_never_starte
 def test_a_cancel_that_lands_before_the_command_starts_is_a_cancel(tmp_path):
     """CI timing run on the round 3 head: submit no longer waits for the supervisor, so a cancel right after submit
     can land before the command starts. The command then never runs, and the job reads cancelled, not failed 127."""
+
     def cancel_first(script, stdin=b""):
         return loop(script.replace("nohup sh -c", ": > cancel\nnohup sh -c", 1), stdin)
 

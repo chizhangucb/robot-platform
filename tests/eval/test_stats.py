@@ -1,4 +1,5 @@
 """Stats against hand-worked values and scipy."""
+
 import math
 
 import numpy as np

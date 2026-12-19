@@ -1,4 +1,5 @@
 """Compute conformance: jobs are capped before they start, tracked until they end, and failures surface."""
+
 import pytest
 from harness import lacks, needs, slot_targets
 

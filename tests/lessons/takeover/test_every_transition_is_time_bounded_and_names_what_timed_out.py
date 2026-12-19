@@ -1,6 +1,7 @@
 """Lesson (takeover): every transition is time-bounded, and a timeout names what timed out. The waiting states
 (sync, blend in, correcting, waiting for the policy, blend out) each time out on their own bound; the cue, the first
 person tick and the handback last a fixed time by construction."""
+
 import numpy as np
 import pytest
 from takeover_kit import FOLLOWER_WP0, RATE, Hand, Holds, ScriptedOperator, events, rig, ticks
@@ -34,8 +35,14 @@ def timed_out(r):
 
 
 def test_sync_times_out_naming_the_joint_left_off(tmp_path):
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 1.0), episode_s=5.0,
-            settings={"sync_s": 0.4})  # nobody brings the leader to the follower
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 1.0),
+        episode_s=5.0,
+        settings={"sync_s": 0.4},
+    )  # nobody brings the leader to the follower
     e = timed_out(r)
     assert e.state == "sync" and e.limit_s == 0.4
     assert "the person did not bring the leader within 0.05 of the follower" in str(e)
@@ -49,8 +56,14 @@ def test_sync_with_leader_drive_times_out_naming_the_drive(tmp_path):
 
 
 def test_blend_in_times_out_when_the_follower_cannot_reach_the_leader(tmp_path):
-    r = rig(tmp_path, device="hand", leader_drive=False, operator=ScriptedOperator(0.5, 9.0), episode_s=6.0,
-            settings={"step_margin": 0.002, "settle_s": 0.2})
+    r = rig(
+        tmp_path,
+        device="hand",
+        leader_drive=False,
+        operator=ScriptedOperator(0.5, 9.0),
+        episode_s=6.0,
+        settings={"step_margin": 0.002, "settle_s": 0.2},
+    )
     hand_near(r)
     e = timed_out(r)
     assert e.state == "blend_in" and e.limit_s == pytest.approx(0.7)
@@ -65,8 +78,13 @@ def test_correcting_times_out_when_the_person_never_hands_back(tmp_path):
 
 def test_waiting_for_the_policy_times_out_when_its_first_rows_never_come(tmp_path):
     slow = {"on": False}
-    r = rig(tmp_path, operator=ScriptedOperator(0.5, 0.5), episode_s=8.0, settings={"policy_s": 0.5},
-            sim_latency_s=lambda i: 9.0 if slow["on"] else 0.0)
+    r = rig(
+        tmp_path,
+        operator=ScriptedOperator(0.5, 0.5),
+        episode_s=8.0,
+        settings={"policy_s": 0.5},
+        sim_latency_s=lambda i: 9.0 if slow["on"] else 0.0,
+    )
     real = r.machine._go
 
     def go(to, t, why, **kw):
@@ -81,8 +99,14 @@ def test_waiting_for_the_policy_times_out_when_its_first_rows_never_come(tmp_pat
 def test_blend_out_times_out_when_the_policy_stays_out_of_reach(tmp_path):
     """The policy holds home; the person took the arm 1.3 rad away from it. At the cap's pace that takes longer than
     the blend's 0.5 s plus 0.2 s to settle."""
-    r = rig(tmp_path, operator=ScriptedOperator(0.5, 2.0), episode_s=8.0, policy=Holds(),
-            leader_waypoints=(FOLLOWER_WP0,), settings={"settle_s": 0.2})
+    r = rig(
+        tmp_path,
+        operator=ScriptedOperator(0.5, 2.0),
+        episode_s=8.0,
+        policy=Holds(),
+        leader_waypoints=(FOLLOWER_WP0,),
+        settings={"settle_s": 0.2},
+    )
     e = timed_out(r)
     assert e.state == "blend_out" and "from the policy's row on follower/" in str(e)
 

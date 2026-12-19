@@ -1,4 +1,5 @@
 """Exports are derived views of one revision digest, refused where an episode's allowed exports say no."""
+
 import json
 import os
 import re
@@ -45,8 +46,14 @@ def test_lerobot_export_has_the_v3_layout_and_matches_the_view(world, tmp_path):
     assert info["codebase_version"] == "v3.0" and info["total_frames"] == n and info["total_episodes"] == 6
     assert info["fps"] == 30 and info["features"]["intervention"] == {"dtype": "bool", "shape": [1], "names": None}
     assert info["features"]["action"]["names"] == ["shoulder_pan", "elbow_flex", "gripper"]
-    for rel in ("meta/tasks.parquet", "meta/stats.json", "meta/episodes/chunk-000/file-000.parquet",
-                "data/chunk-000/file-000.parquet", "meta/rplat_frames.parquet", "rplat_export.json"):
+    for rel in (
+        "meta/tasks.parquet",
+        "meta/stats.json",
+        "meta/episodes/chunk-000/file-000.parquet",
+        "data/chunk-000/file-000.parquet",
+        "meta/rplat_frames.parquet",
+        "rplat_export.json",
+    ):
         assert (out / rel).is_file(), rel
     data = read_parquet(out / "data/chunk-000/file-000.parquet")
     assert len(data["index"]) == n and data["index"] == list(range(n))
@@ -81,7 +88,11 @@ def test_the_intervention_flag_survives_every_export(world, tmp_path):
     got = read_parquet(tmp_path / "a/data/chunk-000/file-000.parquet")["intervention"]
     assert got == want
     export_revision(world.ds, rev, "gr00t", tmp_path / "b")
-    got = [x for k in range(2) for x in read_parquet(tmp_path / f"b/data/chunk-000/episode_{k:06d}.parquet")["intervention"]]
+    got = [
+        x
+        for k in range(2)
+        for x in read_parquet(tmp_path / f"b/data/chunk-000/episode_{k:06d}.parquet")["intervention"]
+    ]
     assert got == want
     export_revision(world.ds, rev, "rlds", tmp_path / "c")
     got = [x for k in range(2) for x in read_parquet(tmp_path / f"c/steps/episode_{k:06d}.parquet")["is_intervention"]]
@@ -111,8 +122,9 @@ def test_gr00t_and_rlds_round_trip(world, tmp_path):
     assert info["total_frames"] == len(frames) and info["total_episodes"] == 2
     rows = [read_parquet(tmp_path / f"g/data/chunk-000/episode_{k:06d}.parquet") for k in range(2)]
     assert sum(len(r["index"]) for r in rows) == len(frames)
-    np.testing.assert_allclose(np.array([a for r in rows for a in r["action"]]), np.array([f.applied for f in frames]),
-                               atol=1e-6)
+    np.testing.assert_allclose(
+        np.array([a for r in rows for a in r["action"]]), np.array([f.applied for f in frames]), atol=1e-6
+    )
     assert [r["next.done"][-1] for r in rows] == [True, True]
     export_revision(world.ds, rev, "rlds", tmp_path / "r")
     steps = [read_parquet(tmp_path / f"r/steps/episode_{k:06d}.parquet") for k in range(2)]
@@ -124,6 +136,7 @@ def test_gr00t_and_rlds_round_trip(world, tmp_path):
 
 # ---------------------------------------------------------------- derived view of one digest
 
+
 def test_the_export_records_digest_version_and_the_allowed_decision(world, tmp_path):
     rev, _ = revision(world, pattern_specs(2))
     done = export_revision(world.ds, rev, "lerobot", tmp_path / "lr")
@@ -131,8 +144,10 @@ def test_the_export_records_digest_version_and_the_allowed_decision(world, tmp_p
     assert m["revision_digest"] == rev.digest and m["revision_id"] == rev.id
     assert m["exporter_version"] == exp.EXPORTER_VERSION and m["format"] == "lerobot"
     assert m["export_id"] == done.export_id and m["action"] == "applied"
-    assert m["applied_action_spec"]["arms"]["follower"] == {"space": "joint_position",
-                                                            "names": ["shoulder_pan", "elbow_flex", "gripper"]}
+    assert m["applied_action_spec"]["arms"]["follower"] == {
+        "space": "joint_position",
+        "names": ["shoulder_pan", "elbow_flex", "gripper"],
+    }
     assert len(m["allowed_exports_decision"]) == 2 and all(d["allowed"] for d in m["allowed_exports_decision"])
     assert all("lerobot" in c["allowed_exports"]["index"] for d in m["allowed_exports_decision"] for c in d["chain"])
     assert m["files"]["data/chunk-000/file-000.parquet"]
@@ -167,7 +182,11 @@ def test_an_episode_that_does_not_allow_the_format_refuses_the_whole_job(world, 
     rev = world.revise([{"step": "curate"}]).revision
     with pytest.raises(ExportRefused) as e:
         export_revision(world.ds, rev, "lerobot", tmp_path / "lr")
-    assert len(e.value.reasons) == 1 and ids[2] in e.value.reasons[0] and "does not allow a lerobot export" in e.value.reasons[0]
+    assert (
+        len(e.value.reasons) == 1
+        and ids[2] in e.value.reasons[0]
+        and "does not allow a lerobot export" in e.value.reasons[0]
+    )
     assert not (tmp_path / "lr").exists() and not exported_log(world)
     log = refused_log(world)
     assert len(log) == 1 and log[0].data["format"] == "lerobot" and ids[2] in log[0].data["reason"]
@@ -317,8 +336,9 @@ def test_test_only_and_forced_handoff_episodes_are_refused(world, tmp_path, flag
 
 def test_a_held_out_episode_is_refused(world, tmp_path):
     rev, ids = revision(world, pattern_specs(2))
-    lock_held_out(world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member,
-                  episode_ids=[ids[0]])
+    lock_held_out(
+        world.ds, workspace_id=rev.workspace_id, task_id=world.task, member_id=world.member, episode_ids=[ids[0]]
+    )
     with pytest.raises(ExportRefused, match="held-out"):
         export_revision(world.ds, rev, "lerobot", tmp_path / "x")
     assert not (tmp_path / "x").exists()
@@ -422,9 +442,11 @@ def test_the_exported_action_is_the_applied_action_not_the_commanded_one(world, 
     rev, _ = revision(world, pattern_specs(2))
     frames = view_frames(world, rev)
     assert all(f.applied is not None and not np.allclose(f.applied, f.action) for f in frames)
-    for fmt, path, col in (("lerobot", "a/data/chunk-000/file-000.parquet", None),
-                           ("gr00t", "b/data/chunk-000/episode_{k:06d}.parquet", None),
-                           ("rlds", "c/steps/episode_{k:06d}.parquet", None)):
+    for fmt, path, col in (
+        ("lerobot", "a/data/chunk-000/file-000.parquet", None),
+        ("gr00t", "b/data/chunk-000/episode_{k:06d}.parquet", None),
+        ("rlds", "c/steps/episode_{k:06d}.parquet", None),
+    ):
         export_revision(world.ds, rev, fmt, tmp_path / path.split("/")[0])
         files = [path] if fmt == "lerobot" else [path.format(k=k) for k in range(2)]
         got = np.array([a for f in files for a in read_parquet(tmp_path / f)["action"]])
@@ -457,8 +479,10 @@ PAUSE = {i: "pause" for i in range(10, 15)}  # the view drops these five steps: 
 
 
 def gap_world(world):
-    ids = world.add([EpSpec(lead=4, move=20, trail=4, phases=PAUSE, control={i: "policy" for i in range(10)})
-                     for _ in range(2)], name="s0")
+    ids = world.add(
+        [EpSpec(lead=4, move=20, trail=4, phases=PAUSE, control={i: "policy" for i in range(10)}) for _ in range(2)],
+        name="s0",
+    )
     allow(world, ids)
     return world.revise([{"step": "curate"}]).revision, ids
 
@@ -470,7 +494,11 @@ def test_an_episode_with_a_gap_is_split_and_the_mapping_is_recorded(world, tmp_p
     assert done.episodes == 4 and done.source_episodes == 2 and done.frames == len(frames) == 2 * 23
     m = json.loads((tmp_path / "lr/rplat_export.json").read_text())
     assert [(e["episode_id"], e["segment"], e["frames"]) for e in m["episodes"]] == [
-        (ids[0], 0, 10), (ids[0], 1, 13), (ids[1], 0, 10), (ids[1], 1, 13)]
+        (ids[0], 0, 10),
+        (ids[0], 1, 13),
+        (ids[1], 0, 10),
+        (ids[1], 1, 13),
+    ]
     assert len(m["gaps"]) == 2 and all(g["gap_ns"] > 1.5 * 1e9 / 30 for g in m["gaps"])
     d = read_parquet(tmp_path / "lr/data/chunk-000/file-000.parquet")
     assert d["frame_index"][:10] == list(range(10)) and d["frame_index"][10:12] == [0, 1]  # each piece restarts
@@ -507,9 +535,19 @@ def test_timestamps_that_drift_from_the_rate_inside_a_piece_are_refused(world):
 
     n = 30
     t = np.cumsum(np.full(n, 33_000_000 * 1.4, dtype=np.int64))  # every step 1.4 periods: under the gap limit
-    e = base.EpisodeData("ep_x", "ses_x", "t", t, np.zeros((n, 1), np.float32), np.zeros((n, 1), np.float32),
-                         np.zeros((n, 1), np.float32), np.zeros((n, 1), bool), np.empty((n, 1), object),
-                         np.empty((n, 1), object), np.zeros((n, 1), np.int64))
+    e = base.EpisodeData(
+        "ep_x",
+        "ses_x",
+        "t",
+        t,
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), np.float32),
+        np.zeros((n, 1), bool),
+        np.empty((n, 1), object),
+        np.empty((n, 1), object),
+        np.zeros((n, 1), np.int64),
+    )
     with pytest.raises(ExportRefused, match="drift"):
         base.split_at_gaps(e, 30, [])
 
