@@ -18,9 +18,9 @@ state                     frames (phase)         control source     what happens
                                                                     the follower and the leader hold. After
                                                                     ``release_s`` (1 s), on a reading that says
                                                                     the person holds it (``engaged``), the leader
-                                                                    is released (torque off). A leader that drifts out of
-                                                                    tolerance goes back to ``sync``, on the same
-                                                                    clock. Bound: ``sync_s`` plus ``release_s``
+                                                                    is released (torque off). A leader that drifts
+                                                                    out of tolerance goes back to ``sync``, on the
+                                                                    same clock. Bound: ``sync_s`` plus ``release_s``
                                                                     from the takeover start (sync and its cue are
                                                                     one bound)
 ``blend_in``              ``blend``              ``human``          the follower blends from where it held to the
@@ -55,9 +55,10 @@ released (see below), then records a ``takeover_transition`` to
 ``timed_out``, ``stopped`` or ``faulted`` with the cause, then ``takeover_end``; the error is raised as itself and the
 loop ends the episode aborted. An episode that ends with a take still on records ``ended`` and ``takeover_end`` (held
 first when it ended on a fault the loop did not hold). Every ``takeover_start`` gets its ``takeover_end``: a take whose
-end the file does not hold keeps the file from being marked whole (``TakeoverLoop.mark_whole``). A handback asked for before the person had the arm (in ``sync``,
-``cued`` or ``blend_in``) cancels the takeover and goes straight to ``wait_policy``. A takeover asked for while the
-policy is coming back (``wait_policy``, ``blend_out``) starts a new one from where the follower is.
+end the file does not hold keeps the file from being marked whole (``TakeoverLoop.mark_whole``). A handback asked
+for before the person had the arm (in ``sync``, ``cued`` or ``blend_in``) cancels the takeover and goes straight to
+``wait_policy``. A takeover asked for while the policy is coming back (``wait_policy``, ``blend_out``) starts a new
+one from where the follower is.
 
 No jump. Every target the machine gives the follower moves at most ``step_cap`` per joint from the last applied
 command (``rplat.station.blend.toward``): below System 0's step and speed limits, so nothing is clamped at a
@@ -99,6 +100,7 @@ System 0 and its records.
 """
 from __future__ import annotations
 
+import contextlib
 import math
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -441,7 +443,12 @@ class Takeover:
         self.unended.add(self._take)  # before its start is written: a failed write still leaves it listed
         self._emit("takeover_start", {"arm": self.arm}, t)
         writes = self.settings.leader_drive and self._torque is not True
-        self._hold_leader(t, check_bound=False)  # before the sync record, so it names the torque written
+        try:
+            self._hold_leader(t, check_bound=False)  # before the sync record, so it names the torque written
+        except BaseException:  # the take is in sync all the same, so the fault records from there
+            with contextlib.suppress(Exception):  # a record that cannot be written never hides the write's error
+                self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
+            raise
         self._go(SYNC, t, "takeover asked", leader_drive=self.settings.leader_drive)
         if writes:
             self._after_io(t)  # the torque write, against sync's bound
@@ -558,8 +565,8 @@ class Takeover:
             if (off > 1e-9).any():
                 j = int(np.argmax(off))
                 raise TeleopRefused("jump", f"{self._name(j)} moves {abs(v[j] - self._last.values[j]):.4f} from the "
-                                    f"last leader reading (bound {self._max_step[self._idx][j] * ticks:.4f}: System 0's "
-                                    "max step per tick)")
+                                    f"last leader reading (bound {self._max_step[self._idx][j] * ticks:.4f}: "
+                                    "System 0's max step per tick)")
         out = _Reading(v, bool(engaged), ns)
         self._last, self._last_time_ns = out, ns
         self._last_tick_ns = t
@@ -689,7 +696,8 @@ class Takeover:
         and the person may let it go, so torque goes on if it may be off (off, or unknown after a write that
         failed). System 0 takes torque on latched or not started (ADR 0022), so this holds whatever ended the take.
         A torque write that fails, or an interrupt that lands in it, holds the station itself (System 0) and leaves
-        the torque unknown in the record. Never raises: returns an interrupt (anything but an ``Exception``) caught
+        the torque unknown in the record. A refusal at System 0's gate (a device swapped since build) holds it too
+        but wrote nothing, so the record keeps the torque as it was (``_set_torque``). Never raises: returns an interrupt (anything but an ``Exception``) caught
         in the write, for a caller with nothing else to raise."""
         if not self.settings.leader_drive or self._torque is True:
             return None
@@ -837,9 +845,10 @@ class TakeoverLoop(ControlLoop):
 
 def handover_report(path: Any, max_step: Sequence[float]) -> dict[str, Any]:
     """From a session file alone: every phase change of every arm, the frames per phase and how many of them may
-    train and the flags on them (``clamped``: System 0 changed a command), and the largest move per tick across every pair of ticks of one episode's control segment (the
-    ``control_loop`` event's steps) where either tick is not autonomous: commanded, applied and measured, per joint,
-    as a fraction of ``max_step`` times the ticks between the two (a skipped tick lets a joint move further)."""
+    train and the flags on them (``clamped``: System 0 changed a command), and the largest move per tick across
+    every pair of ticks of one episode's control segment (the ``control_loop`` event's steps) where either tick is
+    not autonomous: commanded, applied and measured, per joint, as a fraction of ``max_step`` times the ticks
+    between the two (a skipped tick lets a joint move further)."""
     from rplat.data.loader import read_tracks
     from rplat.data.session import SessionReader, control_topic
 
