@@ -697,8 +697,8 @@ class Takeover:
         failed). System 0 takes torque on latched or not started (ADR 0022), so this holds whatever ended the take.
         A torque write that fails, or an interrupt that lands in it, holds the station itself (System 0) and leaves
         the torque unknown in the record. A refusal at System 0's gate (a device swapped since build) holds it too
-        but wrote nothing, so the record keeps the torque as it was (``_set_torque``). Never raises: returns an interrupt (anything but an ``Exception``) caught
-        in the write, for a caller with nothing else to raise."""
+        but wrote nothing, so the record keeps the torque as it was (``_set_torque``). Never raises: returns an
+        interrupt (anything but an ``Exception``) caught in the write, for a caller with nothing else to raise."""
         if not self.settings.leader_drive or self._torque is True:
             return None
         try:
