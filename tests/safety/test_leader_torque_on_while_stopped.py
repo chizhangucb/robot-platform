@@ -142,7 +142,7 @@ def test_a_failed_torque_on_while_latched_or_not_started_holds_and_is_recorded(m
         assert "leader torque failed" in s0.latch.reason
 
 
-def test_a_failed_torque_on_in_a_run_holds_as_before_with_no_extra_event(make, leader):
+def test_a_failed_torque_on_in_a_run_holds_and_is_recorded(make, leader):
     events = []
     s0 = make(teleop=leader, on_event=events.append)
     s0.start()
@@ -150,7 +150,44 @@ def test_a_failed_torque_on_in_a_run_holds_as_before_with_no_extra_event(make, l
     with pytest.raises(RuntimeError, match="not connected"):
         s0.leader_torque(True)
     assert "leader torque failed" in s0.holds[-1]["reason"] and s0.latched and not s0.armed
-    assert not [e for e in events if e["type"] == "leader_torque_failed"]
+    assert [e["reason"] for e in events if e["type"] == "leader_torque_failed"] == [s0.holds[-1]["reason"]]
+
+
+def test_a_stop_that_lands_as_a_torque_on_write_fails_never_hides_the_failure(make, leader):
+    """Codex r1: a stop from another thread lands after the write failed and before System 0's hold, so the hold
+    joins that stop's latch and records nothing of the failure. The failure is still recorded, by name."""
+    events = []
+    s0 = make(teleop=leader, on_event=events.append)
+    s0.start()
+    real_hold = s0.hold
+
+    def hold(why):
+        if why.startswith("leader torque failed"):  # the failure's own hold: another thread's stop lands first
+            th = threading.Thread(target=real_hold, args=("concurrent operator stop",))
+            th.start()
+            th.join(2.0)
+        real_hold(why)
+
+    s0.hold = hold
+    setattr(leader, TORQUE, lambda on: (_ for _ in ()).throw(RuntimeError("leader bus gone")))
+    with pytest.raises(RuntimeError, match="leader bus gone"):
+        s0.leader_torque(True)
+    assert [h["reason"] for h in s0.holds] == ["concurrent operator stop"]  # the hold joined it
+    failed = [e for e in events if e["type"] == "leader_torque_failed"]
+    assert len(failed) == 1 and "leader bus gone" in failed[0]["reason"], events
+
+
+def test_a_listener_that_raises_never_hides_the_write_error(make, leader):
+    def listener(e):
+        if e["type"] == "leader_torque_failed":
+            raise OSError("session file closed")
+
+    s0 = make(teleop=leader, on_event=listener)
+    stopped(s0, "latched")
+    leader.disconnect()
+    with pytest.raises(RuntimeError, match="not connected"):
+        s0.leader_torque(True)
+    assert any(e["type"] == "leader_torque_failed" for e in s0.events)
 
 
 @pytest.mark.parametrize("stop", ["stop", "stop_and_start", "hold"])

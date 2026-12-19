@@ -908,20 +908,18 @@ class System0:
         falls. Torque on holds the leader where it is (the adapter sets each goal to the present pose first), so it
         moves nothing. During a run the write gate still runs first and its holds stand (a dead or expired
         watchdog); only its refusal no longer stops the on write. A device that is not the fake it was at build
-        still refuses it. A failed on write holds, as any failed leader write does; one that fails outside a run
-        (latched or not started, at the gate or since) is also recorded as a ``leader_torque_failed`` event, since a
-        hold that joins a latch already set records nothing new."""
+        still refuses it. A failed on write holds, as any failed leader write does, and is always recorded as a
+        ``leader_torque_failed`` event: a hold that joins a latch already set (one set before the call, or by a
+        stop that lands as it fails) records nothing new."""
         if type(on) is not bool:
             raise ValueError(f"leader torque is True or False, got {on!r}: refused, nothing written")
         with self._leader_lock:
             with self._lock:
-                in_run = True
                 try:
                     self._write_gate(self._clock_ns())
                 except (StopLatched, NotStarted):
                     if not on:
                         raise
-                    in_run = False
                     self._device_gate()  # on, outside a run: still never to a device swapped since build
                 if self.teleop is None:
                     raise SafetyError("no teleop device is attached to System 0")
@@ -935,13 +933,14 @@ class System0:
                 self.teleop.torque_leader(True)
             except BaseException as e:
                 why = f"leader torque failed: {type(e).__name__}: {e}"
-                outside = not in_run or self._run != run[0] or self._stopped_since(run[1])  # the run ended since
                 try:
                     self.hold(why)
                 finally:
-                    if outside:
+                    try:
                         self._event({"type": "leader_torque_failed", "on": True, "reason": why,
                                      "t_ns": self._clock_ns()})
+                    except Exception:  # noqa: BLE001 (a listener's error never hides the write's)
+                        pass
                 raise
 
     def sync_leader(self, values: Sequence[float]) -> tuple[float, ...]:

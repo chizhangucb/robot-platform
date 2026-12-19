@@ -12,8 +12,11 @@ import pytest
 from takeover_kit import ScriptedOperator, rig, watch_torque
 
 from rplat import stop_signals
+from rplat.safety import StopLatched
 from rplat.station.executor import PolicyError
 from rplat.station.loop import RecordingFailed, Stopped
+
+TORQUE = "torque_leader"  # the leader's torque write, named as a string: only System 0 calls it (tests/rules)
 
 
 def in_correcting(r, n=3):
@@ -89,6 +92,9 @@ def policy_worker_dies(r):
 WAYS = {
     # way out: (set it up, what the run raises, the take's last record)
     "operator_stop": (lambda r: on_read(r, lambda: r.s0.hold("operator stop")), Stopped, "ended"),
+    # the tick itself raises the stop: ``_fault`` holds first, then torque on, then records stopped
+    "stop_in_the_tick": (lambda r: on_read(r, lambda: (r.s0.hold("stop"), raise_(StopLatched("stop")))), Stopped,
+                         "stopped"),
     "stop_from_another_thread": (lambda r: on_read(r, lambda: stop_from_another_thread(r)), Stopped, "ended"),
     # the handler latches at once; its interrupt lands in the tick or in the loop's next held write
     "stop_signal": (lambda r: on_read(r, lambda: os.kill(os.getpid(), signal.SIGINT)), KeyboardInterrupt,
@@ -130,3 +136,23 @@ class _nothing:
 
     def __exit__(self, *a):
         return False
+
+
+def test_a_torque_on_that_fails_at_the_way_out_is_in_the_session_file(tmp_path, monkeypatch):
+    """The episode ends while the person drives and the torque on there fails: System 0 holds on it and its
+    ``leader_torque_failed`` event reaches the session file through the loop; the ended record says unknown."""
+    r = rig(tmp_path, operator=ScriptedOperator(1.0, 99.0), episode_s=3.0)
+    seen = watch_torque(r, monkeypatch)
+    real = getattr(r.device, TORQUE)
+
+    def torque(on):
+        if len(seen["writes"]) >= 3:  # the way out's torque on (the first two: on at the start, off at release)
+            raise OSError("leader bus gone")
+        return real(on)
+
+    setattr(r.device, TORQUE, torque)
+    assert r.run()[0].end_reason == "finished"
+    assert seen["writes"] == [True, False, True] and seen["at"][-1][:2] == ("ended", "unknown")
+    assert r.s0.latched and r.s0.latch.reason.startswith("leader torque failed: OSError")
+    failed = [e["data"] for e in r.read().events() if e["type"] == "leader_torque_failed"]
+    assert len(failed) == 1 and failed[0]["on"] is True and "leader bus gone" in failed[0]["reason"], failed

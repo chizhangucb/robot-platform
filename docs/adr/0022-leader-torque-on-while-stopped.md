@@ -19,10 +19,10 @@ In detail:
 - During a run, torque on still passes the write gate first, and the gate's holds stand (a watchdog that is dead or expired holds the station). Only the gate's refusal (`StopLatched`, `NotStarted`) no longer stops the on write, and a stop that lands after the gate does not refuse it either.
 - A device that is not the fake it was at build (a fake rig whose device was swapped) still refuses torque on, latched or not. System 0 is built again for a real device.
 - The write still runs outside the lock `hold` takes, under the leader lock (one leader call at a time), so a stalled leader never delays a stop.
-- A failed on write holds the station, as any failed leader write does. One that fails outside a run (latched or not started at its gate, or since) is also recorded as a System 0 event, `leader_torque_failed` (`on`, `reason`, `t_ns`), which the control loop writes into the session file: a hold that joins a latch already set records nothing new.
+- A failed on write holds the station, as any failed leader write does, and is always recorded as a System 0 event, `leader_torque_failed` (`on`, `reason`, `t_ns`), which the control loop writes into the session file: a hold that joins a latch already set (set before the call, or by a stop that lands as the write fails) records nothing new. A listener that raises on it never hides the write's own error.
 - Every other write is still refused while latched or not started: `command`, `sync_leader`, `line_output`, `scene_reset` and torque off.
 
-The takeover machine uses it at every way out while the person holds the leader: a fault in a tick turns torque on before the hold (a write that fails latches naming itself), a stop or an interrupt in a tick right after the hold, and anything the loop sees (a stop, a stop signal, an interrupt, a loop-side fault, the episode's end) when the loop ends the episode (`Takeover.episode_over`). A torque state that is unknown after a failed write is tried once more there.
+The takeover machine uses it at every way out while the person holds the leader: a fault in a tick turns torque on before the hold (a write that fails latches naming itself), a stop or an interrupt in a tick right after the hold, and anything the loop sees (a stop, a stop signal, an interrupt, a loop-side fault, the episode's end) when the loop ends the episode (`Takeover.episode_over`). A torque state that is unknown after a failed write is tried once more at the way out (in `_fault` for a fault in a tick, else in `episode_over`).
 
 ## What changes in the frozen surface
 
